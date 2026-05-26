@@ -237,6 +237,11 @@ export function renderContextBadge(stats: {
     estimatedTokens: number
     source: 'provider_usage' | 'provider_usage_plus_estimate' | 'estimate_only'
   }
+  sections?: Array<{
+    name: string
+    layer: number
+    tokensEstimate: number
+  }>
 }): string {
   const { utilization, warningLevel, accounting } = stats
   const percent = Math.round(utilization * 100)
@@ -261,7 +266,14 @@ export function renderContextBadge(stats: {
           : ''
   const suffix = sourceLabel ? ` ${sourceLabel}` : ''
 
-  return colorBadge('ctx', `${percent}% ${bar}${suffix}`, color)
+  let sectionInfo = ''
+  if (stats.sections && stats.sections.length > 0) {
+    const parts = stats.sections
+      .map(s => `L${s.layer}:${s.tokensEstimate >= 1000 ? `${Math.round(s.tokensEstimate / 1000)}k` : s.tokensEstimate}`)
+    sectionInfo = ` ${parts.join(' ')}`
+  }
+
+  return colorBadge('ctx', `${percent}% ${bar}${suffix}${sectionInfo}`, color)
 }
 
 export function renderBanner(
@@ -284,6 +296,11 @@ export function renderBanner(
         estimatedTokens: number
         source: 'provider_usage' | 'provider_usage_plus_estimate' | 'estimate_only'
       }
+      sections?: Array<{
+        name: string
+        layer: number
+        tokensEstimate: number
+      }>
     } | null
   },
 ): string {
