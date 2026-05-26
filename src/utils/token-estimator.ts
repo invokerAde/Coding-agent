@@ -213,7 +213,7 @@ export function computeContextStatsFromRuntime(
       source: result.source,
       isExact: result.source === 'provider_usage',
     },
-    sections: runtime.sections.map(s => ({ ...s })),
+    sections: result.sections?.map(s => ({ ...s })),
   }
 }
 
