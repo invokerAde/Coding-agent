@@ -26,6 +26,7 @@ type AnthropicMessage = {
 }
 
 type SystemBlock = {
+  type: 'text'
   text: string
   cache_control?: { type: 'ephemeral' }
 }
@@ -282,12 +283,14 @@ function toAnthropicMessages(messages: ChatMessage[]): {
   const system: SystemBlock[] = []
   if (l1) {
     system.push({
+      type: 'text' as const,
       text: l1,
       cache_control: { type: 'ephemeral' }, // BP2: L1 Static Ledger
     })
   }
   if (l2) {
     system.push({
+      type: 'text' as const,
       text: l2,
       // L2: no explicit cache_control — it changes more often
     })
