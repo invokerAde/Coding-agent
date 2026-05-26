@@ -68,7 +68,12 @@ export function compileContextRuntime(
 
   for (const msg of l3Messages) {
     if (msg.role === 'user') {
-      sections.push(estimateSectionTokens('Ephemeral Knowledge', 3, msg.content))
+      sections.push({
+        name: 'Ephemeral Knowledge',
+        layer: 3,
+        tokensEstimate: estimateMessageTokens(msg),
+        contentSummary: msg.content.length > 120 ? msg.content.slice(0, 120) + '...' : msg.content,
+      })
     }
   }
 
