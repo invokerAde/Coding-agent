@@ -182,6 +182,11 @@ export async function runAgentTurn(args: {
   for (let step = 0; maxSteps == null || step < maxSteps; step++) {
     let runtime = compileCurrent()
     await args.onCompiledRuntime?.(runtime)
+    if (process.env.MINI_CODE_DUMP_PROMPTS && step === 0) {
+      import('./utils/prompt-dump.js').then(({ dumpCompiledRuntime }) =>
+        dumpCompiledRuntime(args.modelName ?? 'unknown', runtime).catch(() => {}),
+      )
+    }
     let modelMessages = runtime.messages
     let latestStats: import('./utils/token-estimator.js').ContextStats | null = null
 
