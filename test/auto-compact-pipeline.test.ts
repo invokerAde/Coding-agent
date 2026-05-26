@@ -416,7 +416,7 @@ describe('Context Compiler Integration', () => {
   it('post-compression order: summary → reinjection → L3 → recent L4', () => {
     const sessionMessages: ChatMessage[] = [
       { role: 'context_summary', content: 'Previous context summary', compressedCount: 10, timestamp: 1 },
-      { role: 'state_reinjection', content: 'State: working on auth', plan: 'fix auth', activeFiles: ['login.ts'] },
+      { role: 'state_reinjection', content: 'State: working on auth', currentPlan: 'fix auth', activeFiles: ['login.ts'] },
       { role: 'user', content: 'hello' },
       { role: 'assistant', content: 'hi' },
     ]

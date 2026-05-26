@@ -22,7 +22,7 @@ const LEGACY_EVENT_TYPES = new Set([
   'collapse',
 ])
 
-type EventType = 'system' | 'user' | 'assistant' | 'thinking' | 'progress' | 'tool_call' | 'tool_result' | 'context_compacted' | 'context_summary_message' | 'state_reinjected' | 'tool_result_cleared' | 'dehydrated_placeholder' | 'compact_circuit_breaker_opened' | 'breaker_reset' | 'rename'
+type EventType = 'system' | 'user' | 'assistant' | 'thinking' | 'progress' | 'tool_call' | 'tool_result' | 'context_compacted' | 'context_summary_message' | 'state_reinjected' | 'tool_result_cleared' | 'dehydrated_placeholder' | 'compact_circuit_breaker_opened' | 'compact_circuit_breaker_reset' | 'rename'
 
 type SessionEvent = {
   type: EventType
@@ -205,7 +205,7 @@ export async function saveSession(
 export async function appendBreakerEvent(
   cwd: string,
   sessionId: string,
-  eventType: 'compact_circuit_breaker_opened' | 'breaker_reset',
+  eventType: 'compact_circuit_breaker_opened' | 'compact_circuit_breaker_reset',
 ): Promise<void> {
   const dir = projectDir(cwd)
   const filePath = sessionFilePath(cwd, sessionId)
@@ -326,7 +326,7 @@ export function recoverCircuitBreakerState(events: SessionEvent[]): CircuitBreak
   // Scan for the last breaker boundary event to determine current state
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i]!
-    if (event.type === 'breaker_reset') {
+    if (event.type === 'compact_circuit_breaker_reset') {
       return undefined  // breaker was manually reset, not opened
     }
     if (event.type === 'compact_circuit_breaker_opened') {
@@ -682,7 +682,7 @@ export async function loadTranscript(
             body: `[Context compaction circuit breaker opened — auto compaction disabled. Use /compact to retry manually.]`,
           })
           break
-        case 'breaker_reset':
+        case 'compact_circuit_breaker_reset':
           entries.push({
             kind: 'assistant',
             body: `[Context compaction circuit breaker reset — auto compaction re-enabled.]`,

@@ -833,7 +833,7 @@ async function handleInput(
         args.sessionMessages.push(...result.messages)
         args.alreadySavedCount = args.sessionMessages.length - 1
         args.circuitBreaker.reset()
-        await appendBreakerEvent(args.cwd, args.sessionId, 'breaker_reset')
+        await appendBreakerEvent(args.cwd, args.sessionId, 'compact_circuit_breaker_reset')
         const savedPct = Math.round((1 - result.tokensAfter / result.tokensBefore) * 100)
         const savedTokens = result.tokensBefore - result.tokensAfter
         state.compressionStatus = `ctx -${savedPct}% (saved ${savedTokens >= 1000 ? `${Math.round(savedTokens / 1000)}K` : savedTokens} tokens)`

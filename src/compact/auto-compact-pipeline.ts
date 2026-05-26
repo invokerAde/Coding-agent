@@ -510,8 +510,27 @@ function buildStateReinjectionPayload(messages: ChatMessage[]): StateReinjection
       newToolEntries.push(`[ERROR ${msg.toolName}]: ${errPreview}`)
     }
   }
-  if (newToolEntries.length > 0) {
-    const unique = [...new Set(newToolEntries)]
+  // ── in-flight: tool calls without matching tool_result ──
+  const pairedIds = new Set<string>()
+  const inFlightEntries: string[] = []
+  for (let i = recentMessages.length - 1; i >= 0; i--) {
+    const msg = recentMessages[i]
+    if (msg?.role === 'tool_result') {
+      pairedIds.add(msg.toolUseId)
+    }
+  }
+  for (let i = recentMessages.length - 1; i >= 0; i--) {
+    const msg = recentMessages[i]
+    if (msg?.role === 'assistant_tool_call' && !pairedIds.has(msg.toolUseId) && !seenToolNames.has(msg.toolUseId)) {
+      seenToolNames.add(msg.toolUseId)
+      inFlightEntries.push(`[IN-FLIGHT ${msg.toolName}]`)
+    }
+  }
+
+  // Build final toolState: baselines | new activity | errors | in-flight
+  const allNewEntries = [...newToolEntries, ...inFlightEntries]
+  if (allNewEntries.length > 0) {
+    const unique = [...new Set(allNewEntries)]
     const newSummary = unique.join('; ')
     if (toolState) {
       toolState = toolState + ' | ' + newSummary

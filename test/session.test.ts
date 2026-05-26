@@ -43,12 +43,12 @@ function makePipelineResult(overrides: Partial<AutoCompactPipelineResult> = {}):
   return {
     messages: [
       { role: 'context_summary', content: 'Test summary', compressedCount: 5, timestamp: Date.now() },
-      { role: 'state_reinjection', content: '[State Reinjection]', plan: 'test plan' },
+      { role: 'state_reinjection', content: '[State Reinjection]', currentPlan: 'test plan' },
       { role: 'user', content: 'tail user' },
       { role: 'assistant', content: 'tail assistant' },
     ],
     summary: { role: 'context_summary', content: 'Test summary', compressedCount: 5, timestamp: Date.now() },
-    stateReinjection: { role: 'state_reinjection', content: '[State Reinjection]', plan: 'test plan' },
+    stateReinjection: { role: 'state_reinjection', content: '[State Reinjection]', currentPlan: 'test plan' },
     tokensBefore: 100000,
     tokensAfter: 5000,
     removedCount: 5,
@@ -322,7 +322,7 @@ describe('session persistence', () => {
     const pipelineResult = makePipelineResult({
       messages: [
         { role: 'context_summary', content: 'Summary of 4 messages', compressedCount: 4, timestamp: Date.now() },
-        { role: 'state_reinjection', content: '[State Reinjection]', plan: 'test' },
+        { role: 'state_reinjection', content: '[State Reinjection]', currentPlan: 'test' },
         { role: 'user', content: 'after compact user' },
         { role: 'assistant', content: 'after compact assistant' },
       ],
@@ -610,7 +610,7 @@ describe('breaker recovery', () => {
     const events = [
       { type: 'user', uuid: '1', timestamp: '2026-01-01T00:00:00Z', sessionId: 's1', cwd: '/t', parentUuid: null },
       { type: 'compact_circuit_breaker_opened', uuid: '2', timestamp: '2026-01-01T00:01:00Z', sessionId: 's1', cwd: '/t', parentUuid: '1' },
-      { type: 'breaker_reset', uuid: '3', timestamp: '2026-01-01T00:02:00Z', sessionId: 's1', cwd: '/t', parentUuid: '2' },
+      { type: 'compact_circuit_breaker_reset', uuid: '3', timestamp: '2026-01-01T00:02:00Z', sessionId: 's1', cwd: '/t', parentUuid: '2' },
     ]
     const state = recoverCircuitBreakerState(events as any)
     assert.strictEqual(state, undefined, 'breaker_reset after opened should return undefined (breaker closed)')
@@ -628,7 +628,7 @@ describe('breaker recovery', () => {
   it('opened → reset → opened again returns opened', () => {
     const events = [
       { type: 'compact_circuit_breaker_opened', uuid: '1', timestamp: '2026-01-01T00:00:00Z', sessionId: 's1', cwd: '/t', parentUuid: null },
-      { type: 'breaker_reset', uuid: '2', timestamp: '2026-01-01T00:01:00Z', sessionId: 's1', cwd: '/t', parentUuid: '1' },
+      { type: 'compact_circuit_breaker_reset', uuid: '2', timestamp: '2026-01-01T00:01:00Z', sessionId: 's1', cwd: '/t', parentUuid: '1' },
       { type: 'compact_circuit_breaker_opened', uuid: '3', timestamp: '2026-01-01T00:02:00Z', sessionId: 's1', cwd: '/t', parentUuid: '2' },
     ]
     const state = recoverCircuitBreakerState(events as any)
