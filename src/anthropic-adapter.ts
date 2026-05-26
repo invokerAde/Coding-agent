@@ -387,19 +387,6 @@ export class AnthropicModelAdapter implements ModelAdapter {
     const runtime = await this.getRuntimeConfig()
     const payload = toAnthropicMessages(messages)
 
-    // Auto-cache: mark the last assistant text block so that growing conversation
-    // history benefits from Anthropic's automatic cache prefix matching.
-    for (let i = payload.messages.length - 1; i >= 0; i--) {
-      const msg = payload.messages[i]!
-      if (msg.role === 'assistant') {
-        const lastBlock = msg.content[msg.content.length - 1]
-        if (lastBlock && !('cache_control' in lastBlock)) {
-          (lastBlock as Record<string, unknown>).cache_control = { type: 'ephemeral' }
-        }
-        break
-      }
-    }
-
     const url = `${runtime.baseUrl.replace(/\/$/, '')}/v1/messages`
     const maxOutputTokens = resolveMaxOutputTokens(
       runtime.model,
@@ -436,6 +423,7 @@ export class AnthropicModelAdapter implements ModelAdapter {
       messages: payload.messages,
       tools: toolDefs,
       max_tokens: maxOutputTokens,
+      cache_control: { type: 'ephemeral' as const },
     }
 
     const maxRetries = getRetryLimit()

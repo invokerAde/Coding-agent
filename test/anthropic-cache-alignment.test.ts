@@ -144,11 +144,13 @@ describe('cache breakpoint layout', () => {
     )
   })
 
-  it('explicit breakpoints do not exceed 3', () => {
-    // Count explicit cache_control placements from toAnthropicMessages
-    // (system L1, ephemeral knowledge) -- tools are handled in adapter.next()
-    // So from toAnthropicMessages alone, max 2 explicit breakpoints.
-    // In the full pipeline (adapter.next()), max 3: tools BP1, L1, L3
+  it('3 explicit breakpoints + 1 top-level auto-cache', () => {
+    // Layout: 3 explicit cache_control (tools, L1, L3) + 1 top-level auto-cache
+    // - BP1: last tool definition (in adapter.next())
+    // - BP2: L1 system block (in toAnthropicMessages)
+    // - BP3: L3 ephemeral knowledge block (in toAnthropicMessages)
+    // - Auto: top-level cache_control on request body (in adapter.next())
+    // Total: 3 explicit + 1 auto-cache = no 4th explicit breakpoint on messages
 
     const messages: ChatMessage[] = [
       {
@@ -166,13 +168,13 @@ describe('cache breakpoint layout', () => {
     ]
     const result = toAnthropicMessages(messages)
 
-    // Count cache_control occurrences in system
+    // Count cache_control in system — only L1
     const systemCacheCount = result.system.filter(
       block => 'cache_control' in block
     ).length
-    assert.equal(systemCacheCount, 1) // Only L1
+    assert.equal(systemCacheCount, 1, 'only L1 system block has explicit cache_control')
 
-    // Count cache_control in messages
+    // Count cache_control in message blocks — only L3 ephemeral knowledge
     let msgCacheCount = 0
     for (const msg of result.messages) {
       for (const block of msg.content) {
@@ -181,15 +183,15 @@ describe('cache breakpoint layout', () => {
         }
       }
     }
-    assert.equal(msgCacheCount, 1) // Only ephemeral knowledge
+    assert.equal(msgCacheCount, 1, 'only L3 ephemeral knowledge block has explicit cache_control')
 
-    // Total explicit from toAnthropicMessages: 2 (L1 + L3)
-    // plus BP1 (tools) from adapter.next() = 3 total
+    // Total from toAnthropicMessages: 2 explicit (L1 + L3)
+    // Adapter.next() adds: 1 explicit (tools) + 1 top-level auto-cache
+    // Final: 3 explicit breakpoints + 1 auto-cache
     assert.equal(systemCacheCount + msgCacheCount, 2)
-    assert.ok(systemCacheCount + msgCacheCount <= 3)
   })
 
-  it('auto-cache mark is on last assistant text block', async () => {
+  it('request body has top-level cache_control for automatic caching', async () => {
     const requests: unknown[] = []
 
     globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
@@ -218,20 +220,49 @@ describe('cache breakpoint layout', () => {
     await adapter.next(messages)
 
     assert.equal(requests.length, 1)
+    const request = requests[0] as Record<string, unknown>
+
+    // Top-level cache_control enables Anthropic automatic caching
+    assert.deepEqual(request.cache_control, { type: 'ephemeral' })
+  })
+
+  it('last assistant text block does NOT have explicit cache_control', async () => {
+    const requests: unknown[] = []
+
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      requests.push(JSON.parse(String(init?.body ?? '{}')))
+      return new Response(JSON.stringify({
+        stop_reason: 'end_turn',
+        content: [{ type: 'text', text: '<final>Hello back' }],
+      }), { status: 200 })
+    }) as typeof fetch
+
+    const tools = createEchoTools()
+    const adapter = new AnthropicModelAdapter(tools, async () => createRuntime())
+
+    const messages: ChatMessage[] = [
+      { role: 'user', content: 'Hello' },
+      { role: 'assistant', content: 'Hi!' },
+      { role: 'user', content: 'More' },
+    ]
+
+    await adapter.next(messages)
+
+    assert.equal(requests.length, 1)
     const request = requests[0] as {
       messages: Array<{ role: string; content: Array<Record<string, unknown>> }>
     }
 
-    // Find the last assistant message
+    // Last assistant message's last block should NOT have cache_control
+    // (auto-cache is handled by top-level cache_control, not per-block)
     const lastAssistant = request.messages
       .filter(msg => msg.role === 'assistant')
       .at(-1)
-
     assert.ok(lastAssistant)
-    // The last content block of the last assistant message should have cache_control
     const lastBlock = lastAssistant!.content[lastAssistant!.content.length - 1]
     assert.ok(lastBlock)
-    assert.deepEqual(lastBlock!.cache_control, { type: 'ephemeral' })
+    assert.equal(lastBlock!.cache_control, undefined,
+      'last assistant block should NOT have cache_control — auto-cache is top-level')
   })
 
   it('thinking blocks do not get cache_control', () => {
