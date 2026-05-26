@@ -7,6 +7,8 @@ import type {
   ProviderUsage,
 } from './types.js'
 import type { PermissionManager } from './permissions.js'
+import { compileContextRuntime, type CompilerDeps } from './context-compiler.js'
+import type { CompiledContextRuntime } from './types.js'
 import { microcompact } from './compact/microcompact.js'
 import { autoCompact } from './compact/auto-compact.js'
 import {
@@ -112,7 +114,8 @@ function isRecoverableThinkingStop(args: {
 export async function runAgentTurn(args: {
   model: ModelAdapter
   tools: ToolRegistry
-  messages: ChatMessage[]
+  sessionMessages: ChatMessage[]
+  compilerDeps: CompilerDeps
   cwd: string
   permissions?: PermissionManager
   maxSteps?: number
@@ -127,10 +130,10 @@ export async function runAgentTurn(args: {
   onContextStats?: (stats: import('./utils/token-estimator.js').ContextStats) => void
   contentReplacementState?: ContentReplacementState
   contextCollapseState?: ContextCollapseState
-}): Promise<ChatMessage[]> {
+}): Promise<{ sessionMessages: ChatMessage[]; runtime: CompiledContextRuntime }> {
   const maxSteps = args.maxSteps
   const modelName = args.modelName ?? ''
-  let messages = args.messages
+  let sessionMessages = args.sessionMessages
   let emptyResponseRetryCount = 0
   let recoverableThinkingRetryCount = 0
   let toolErrorCount = 0
@@ -151,8 +154,8 @@ export async function runAgentTurn(args: {
   }
 
   const pushContinuationPrompt = (content: string) => {
-    messages = [
-      ...messages,
+    sessionMessages = [
+      ...sessionMessages,
       {
         role: 'user',
         content,
@@ -162,8 +165,8 @@ export async function runAgentTurn(args: {
 
   const appendThinkingBlocks = (blocks: ProviderThinkingBlock[] | undefined) => {
     if (!blocks || blocks.length === 0) return
-    messages = [
-      ...messages,
+    sessionMessages = [
+      ...sessionMessages,
       {
         role: 'assistant_thinking',
         blocks,
@@ -171,65 +174,84 @@ export async function runAgentTurn(args: {
     ]
   }
 
+  const compileCurrent = (): CompiledContextRuntime => {
+    return compileContextRuntime(sessionMessages, args.compilerDeps)
+  }
+
   for (let step = 0; maxSteps == null || step < maxSteps; step++) {
+    let runtime = compileCurrent()
+    let modelMessages = runtime.messages
     let latestStats: import('./utils/token-estimator.js').ContextStats | null = null
-    let modelMessages = messages
 
     if (modelName) {
-      latestStats = computeContextStats(messages, modelName)
+      latestStats = computeContextStats(modelMessages, modelName, runtime.sections)
 
       if (!snippedThisTurn) {
         const snipResult = await snipCompactConversation({
-          messages,
+          messages: modelMessages,
           contextStats: latestStats,
           modelContextWindow: latestStats.effectiveInput,
         })
         if (snipResult.didSnip) {
-          messages = snipResult.messages
+          const l3Count = runtime.messages.length - sessionMessages.length
+          sessionMessages = snipResult.messages.slice(l3Count)
           snippedThisTurn = true
           await args.onSnipCompact?.(snipResult)
-          latestStats = computeContextStats(messages, modelName)
+          runtime = compileCurrent()
+          modelMessages = runtime.messages
+          latestStats = computeContextStats(modelMessages, modelName, runtime.sections)
           args.onContextStats?.(latestStats)
         }
       }
 
-      const beforeMicrocompact = messages
-      messages = microcompact(messages, modelName)
-      if (messages !== beforeMicrocompact) {
-        latestStats = computeContextStats(messages, modelName)
+      const beforeMicrocompact = modelMessages
+      const compacted = microcompact(modelMessages, modelName)
+      if (compacted !== beforeMicrocompact) {
+        const l3Count = runtime.messages.length - sessionMessages.length
+        sessionMessages = compacted.slice(l3Count)
+        runtime = compileCurrent()
+        modelMessages = runtime.messages
+        latestStats = computeContextStats(modelMessages, modelName, runtime.sections)
         args.onContextStats?.(latestStats)
       }
 
       const collapseResult = await applyContextCollapseIfNeeded(
-        messages,
+        modelMessages,
         modelName,
         args.model,
         contextCollapseState,
       )
       replaceContextCollapseState(collapseResult.state)
+      const prevMessages = modelMessages
       modelMessages = collapseResult.messages
       if (collapseResult.collapsed) {
+        const l3Count = runtime.messages.length - sessionMessages.length
+        sessionMessages = collapseResult.messages.slice(l3Count)
         await args.onContextCollapse?.(collapseResult)
-        latestStats = computeContextStats(modelMessages, modelName)
+        runtime = compileCurrent()
+        modelMessages = runtime.messages
+        latestStats = computeContextStats(modelMessages, modelName, runtime.sections)
         args.onContextStats?.(latestStats)
-      } else if (modelMessages !== messages) {
-        latestStats = computeContextStats(modelMessages, modelName)
+      } else if (modelMessages !== prevMessages) {
+        latestStats = computeContextStats(modelMessages, modelName, runtime.sections)
         args.onContextStats?.(latestStats)
       }
     }
 
     // AutoCompact: LLM-based compression when context is critical (first step only)
     if (step === 0 && modelName) {
-      latestStats = latestStats ?? computeContextStats(modelMessages, modelName)
+      latestStats = latestStats ?? computeContextStats(modelMessages, modelName, runtime.sections)
       args.onContextStats?.(latestStats)
       if (latestStats.warningLevel === 'critical' || latestStats.warningLevel === 'blocked') {
         const result = await autoCompact(modelMessages, modelName, args.model)
         if (result) {
-          messages = result.messages
-          modelMessages = messages
+          const l3Count = runtime.messages.length - sessionMessages.length
+          sessionMessages = result.messages.slice(l3Count)
+          runtime = compileCurrent()
+          modelMessages = runtime.messages
           replaceContextCollapseState(createContextCollapseState())
           await args.onAutoCompact?.(result)
-          latestStats = computeContextStats(messages, modelName)
+          latestStats = computeContextStats(modelMessages, modelName, runtime.sections)
           args.onContextStats?.(latestStats)
         }
       }
@@ -249,8 +271,8 @@ export async function runAgentTurn(args: {
       ) {
         args.onProgressMessage?.(next.content)
         appendThinkingBlocks(next.thinkingBlocks)
-        messages = [
-          ...messages,
+        sessionMessages = [
+          ...sessionMessages,
           { role: 'assistant_progress', content: next.content },
         ]
         pushContinuationPrompt(
@@ -277,8 +299,8 @@ export async function runAgentTurn(args: {
             ? '模型在 thinking 阶段触发 max_tokens，正在继续请求后续步骤...'
             : '模型返回 pause_turn，正在继续请求后续步骤...'
         args.onProgressMessage?.(progressContent)
-        messages = [
-          ...messages,
+        sessionMessages = [
+          ...sessionMessages,
           { role: 'assistant_progress', content: progressContent },
         ]
         pushContinuationPrompt(
@@ -314,13 +336,16 @@ export async function runAgentTurn(args: {
 
         args.onAssistantMessage?.(fallbackContent)
         appendThinkingBlocks(next.thinkingBlocks)
-        return [
-          ...messages,
-          {
-            role: 'assistant',
-            content: fallbackContent,
-          },
-        ]
+        return {
+          sessionMessages: [
+            ...sessionMessages,
+            {
+              role: 'assistant',
+              content: fallbackContent,
+            },
+          ],
+          runtime: compileCurrent(),
+        }
       }
 
       const assistantMessage: ChatMessage = {
@@ -329,7 +354,7 @@ export async function runAgentTurn(args: {
       }
       appendThinkingBlocks(next.thinkingBlocks)
       const withAssistant: ChatMessage[] = [
-        ...messages,
+        ...sessionMessages,
         withProviderUsage(assistantMessage, next.usage),
       ]
 
@@ -337,7 +362,7 @@ export async function runAgentTurn(args: {
         args.onAssistantMessage?.(next.content)
       }
 
-      return withAssistant
+      return { sessionMessages: withAssistant, runtime: compileCurrent() }
     }
 
     appendThinkingBlocks(next.thinkingBlocks)
@@ -345,8 +370,8 @@ export async function runAgentTurn(args: {
     if (next.content) {
       if (next.contentKind === 'progress') {
         args.onProgressMessage?.(next.content)
-        messages = [
-          ...messages,
+        sessionMessages = [
+          ...sessionMessages,
           withProviderUsage({ role: 'assistant_progress', content: next.content }, next.usage),
         ]
         pushContinuationPrompt(
@@ -354,8 +379,8 @@ export async function runAgentTurn(args: {
         )
       } else {
         args.onAssistantMessage?.(next.content)
-        messages = [
-          ...messages,
+        sessionMessages = [
+          ...sessionMessages,
           withProviderUsage(
             { role: 'assistant', content: next.content },
             (next.calls?.length ?? 0) > 0 ? undefined : next.usage,
@@ -365,7 +390,7 @@ export async function runAgentTurn(args: {
     }
 
     if ((next.calls?.length ?? 0) === 0 && next.content && next.contentKind !== 'progress') {
-      return messages
+      return { sessionMessages, runtime: compileCurrent() }
     }
 
     const executedToolResults: Array<{
@@ -427,8 +452,8 @@ export async function runAgentTurn(args: {
       toolResultById.get(entry.call.id) ?? entry.toolResult,
     )
 
-    messages = [
-      ...messages,
+    sessionMessages = [
+      ...sessionMessages,
       ...toolCallMessages,
       ...toolResults,
     ]
@@ -438,25 +463,28 @@ export async function runAgentTurn(args: {
       const question = awaitUserEntry.result.output.trim()
         if (question.length > 0) {
           args.onAssistantMessage?.(question)
-          messages = [
-            ...messages,
+          sessionMessages = [
+            ...sessionMessages,
             {
               role: 'assistant',
               content: question,
             },
           ]
         }
-        return messages
+        return { sessionMessages, runtime: compileCurrent() }
     }
   }
 
   const maxStepContent = `达到最大工具步数限制，已停止当前回合。`
   args.onAssistantMessage?.(maxStepContent)
-  return [
-    ...messages,
-    {
-      role: 'assistant',
-      content: maxStepContent,
-    },
-  ]
+  return {
+    sessionMessages: [
+      ...sessionMessages,
+      {
+        role: 'assistant',
+        content: maxStepContent,
+      },
+    ],
+    runtime: compileCurrent(),
+  }
 }
