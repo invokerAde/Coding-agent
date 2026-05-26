@@ -1,20 +1,12 @@
+import process from 'node:process'
 import type { McpServerSummary } from './mcp.js'
 import type { SkillSummary } from './skills.js'
-import { loadMemory } from './memory.js'
 
-export async function buildSystemPrompt(
-  cwd: string,
-  permissionSummary: string[] = [],
-  extras?: {
-    skills?: SkillSummary[]
-    mcpServers?: McpServerSummary[]
-  },
-): Promise<string> {
+export function buildStaticLedger(): string {
   const parts = [
     'You are mini-code, a terminal coding assistant.',
     'Default behavior: inspect the repository, use tools, make code changes when appropriate, and explain results clearly.',
     'Prefer reading files, searching code, editing files, and running verification commands over giving purely theoretical advice.',
-    `Current cwd: ${cwd}`,
     'You can inspect or modify paths outside the current cwd when the user asks, but tool permissions may pause for approval first.',
     'When making code changes, keep them minimal, practical, and working-oriented.',
     'If the user clearly asked you to build, modify, optimize, or generate something, do the work instead of stopping at a plan.',
@@ -29,15 +21,33 @@ export async function buildSystemPrompt(
     '- Do not stop after a progress update. After a <progress> message, continue the task in the next step.',
     '- Plain assistant text without <progress> is treated as a completed assistant message for this turn.',
   ]
+  return parts.join('\n\n')
+}
 
-  if (permissionSummary.length > 0) {
-    parts.push(`Permission context:\n${permissionSummary.join('\n')}`)
+export function buildDynamicEnvironment(args: {
+  cwd: string
+  permissionSummary: string[]
+  skills: SkillSummary[]
+  mcpServers: McpServerSummary[]
+  model?: string
+}): string {
+  const parts: string[] = []
+
+  parts.push(`Current cwd: ${args.cwd}`)
+  parts.push(`Current time: ${new Date().toISOString()}`)
+  parts.push(`Platform: ${process.platform}`)
+
+  if (args.model) {
+    parts.push(`Model: ${args.model}`)
   }
 
-  const skills = extras?.skills ?? []
-  if (skills.length > 0) {
+  if (args.permissionSummary.length > 0) {
+    parts.push(`Permission context:\n${args.permissionSummary.join('\n')}`)
+  }
+
+  if (args.skills.length > 0) {
     parts.push(
-      `Available skills:\n${skills
+      `Available skills:\n${args.skills
         .map(skill => `- ${skill.name}: ${skill.description}`)
         .join('\n')}`,
     )
@@ -45,7 +55,7 @@ export async function buildSystemPrompt(
     parts.push('Available skills:\n- none discovered')
   }
 
-  const mcpServers = extras?.mcpServers ?? []
+  const mcpServers = args.mcpServers
   if (mcpServers.length > 0) {
     parts.push(
       `Configured MCP servers:\n${mcpServers
@@ -89,10 +99,25 @@ export async function buildSystemPrompt(
     }
   }
 
-  const memorySection = await loadMemory(cwd)
-  if (memorySection) {
-    parts.push(memorySection)
-  }
-
   return parts.join('\n\n')
+}
+
+export async function buildSystemPrompt(
+  cwd: string,
+  permissionSummary: string[] = [],
+  extras?: {
+    skills?: SkillSummary[]
+    mcpServers?: McpServerSummary[]
+    model?: string
+  },
+): Promise<string> {
+  const l1 = buildStaticLedger()
+  const l2 = buildDynamicEnvironment({
+    cwd,
+    permissionSummary,
+    skills: extras?.skills ?? [],
+    mcpServers: extras?.mcpServers ?? [],
+    model: extras?.model,
+  })
+  return l1 + '\n\n' + l2
 }
