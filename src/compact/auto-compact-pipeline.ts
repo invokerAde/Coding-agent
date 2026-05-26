@@ -407,8 +407,8 @@ function buildStateReinjectionPayload(messages: ChatMessage[]): StateReinjection
   let currentPlan: string | undefined
   for (let i = recentMessages.length - 1; i >= 0; i--) {
     const msg = recentMessages[i]
-    if (msg?.role === 'state_reinjection' && (msg as { plan?: string }).plan) {
-      currentPlan = (msg as { plan?: string }).plan
+    if (msg?.role === 'state_reinjection' && (msg as { currentPlan?: string }).currentPlan) {
+      currentPlan = (msg as { currentPlan?: string }).currentPlan
       break
     }
   }
@@ -488,30 +488,42 @@ function buildStateReinjectionPayload(messages: ChatMessage[]): StateReinjection
     activeFileSnippets = snippetParts.join('\n\n')
   }
 
-  // ── toolState: recent active tool names and last failure summary ──
+  // ── toolState: baseline from previous reinjection, then overlay recent activity ──
   let toolState: string | undefined
+  for (let i = recentMessages.length - 1; i >= 0; i--) {
+    const msg = recentMessages[i]
+    if (msg?.role === 'state_reinjection' && (msg as { toolState?: string }).toolState) {
+      toolState = (msg as { toolState?: string }).toolState
+      break
+    }
+  }
   const seenToolNames = new Set<string>()
-  const toolEntries: string[] = []
+  const newToolEntries: string[] = []
   for (let i = recentMessages.length - 1; i >= 0; i--) {
     const msg = recentMessages[i]
     if (msg?.role === 'assistant_tool_call' && !seenToolNames.has(msg.toolName)) {
       seenToolNames.add(msg.toolName)
-      toolEntries.unshift(msg.toolName)
+      newToolEntries.unshift(msg.toolName)
     }
     if (msg?.role === 'tool_result' && msg.isError) {
       const errPreview = msg.content.slice(0, 100)
-      toolEntries.push(`[ERROR ${msg.toolName}]: ${errPreview}`)
+      newToolEntries.push(`[ERROR ${msg.toolName}]: ${errPreview}`)
     }
   }
-  if (toolEntries.length > 0) {
-    const unique = [...new Set(toolEntries)]
-    toolState = unique.join('; ')
+  if (newToolEntries.length > 0) {
+    const unique = [...new Set(newToolEntries)]
+    const newSummary = unique.join('; ')
+    if (toolState) {
+      toolState = toolState + ' | ' + newSummary
+    } else {
+      toolState = newSummary
+    }
     if (toolState.length > 500) toolState = toolState.slice(0, 500) + '...'
   }
 
   return {
     currentPlan,
-    activeFiles: activeFiles.slice(0, 5),
+    activeFiles: activeFiles.slice(0, 3),
     activeFileSnippets,
     toolState,
     agentState,
@@ -529,8 +541,6 @@ function buildStateReinjectionMessage(
   // Non-degradable template: all non-empty fields rendered in fixed order
   if (payload.currentPlan) {
     parts.push(`\nCurrent plan: ${payload.currentPlan}`)
-  } else if (payload.plan) {
-    parts.push(`\nPlan: ${payload.plan}`)
   }
   if (payload.nextStep) {
     parts.push(`\nNext step: ${payload.nextStep}`)
@@ -556,7 +566,7 @@ function buildStateReinjectionMessage(
   return {
     role: 'state_reinjection',
     content: parts.join('\n'),
-    plan: payload.currentPlan ?? payload.plan,
+    currentPlan: payload.currentPlan,
     activeFiles: payload.activeFiles,
     toolState: payload.toolState,
     agentState: payload.agentState,

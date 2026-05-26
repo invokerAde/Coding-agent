@@ -49,7 +49,7 @@ export type ChatMessage =
   | ({
       role: 'state_reinjection'
       content: string
-      plan?: string
+      currentPlan?: string
       activeFiles?: string[]
       toolState?: string
       agentState?: string
@@ -172,13 +172,12 @@ export type DehydrationStats = {
 // ── State Reinjection ──
 
 export type StateReinjectionPayload = {
-  plan?: string
   currentPlan?: string
+  nextStep?: string
   activeFiles?: string[]
   activeFileSnippets?: string
   toolState?: string
   agentState?: string
-  nextStep?: string
 }
 
 // ── Auto-Compact Pipeline ──
