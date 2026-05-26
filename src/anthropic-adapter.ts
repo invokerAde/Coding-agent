@@ -232,6 +232,26 @@ function pushAnthropicMessage(
   messages.push({ role, content: [block] })
 }
 
+/**
+ * Stable JSON serialization: recursively sorts object keys so that
+ * semantically identical objects produce identical JSON strings.
+ * This prevents cache misses caused by key ordering differences
+ * in tool schemas and tool_use.input.
+ */
+function stableJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value)
+  }
+  if (Array.isArray(value)) {
+    return '[' + value.map(stableJson).join(',') + ']'
+  }
+  const keys = Object.keys(value as Record<string, unknown>).sort()
+  const pairs = keys.map(k => {
+    return JSON.stringify(k) + ':' + stableJson((value as Record<string, unknown>)[k])
+  })
+  return '{' + pairs.join(',') + '}'
+}
+
 function toAnthropicMessages(messages: ChatMessage[]): {
   system: string
   messages: AnthropicMessage[]
@@ -272,7 +292,7 @@ function toAnthropicMessages(messages: ChatMessage[]): {
         type: 'tool_use',
         id: message.toolUseId,
         name: message.toolName,
-        input: message.input,
+        input: JSON.parse(stableJson(message.input)),
       })
       continue
     }
@@ -342,11 +362,13 @@ export class AnthropicModelAdapter implements ModelAdapter {
       model: runtime.model,
       system: payload.system,
       messages: payload.messages,
-      tools: this.tools.list().map(tool => ({
-        name: tool.name,
-        description: tool.description,
-        input_schema: tool.inputSchema,
-      })),
+      tools: this.tools.list().map(tool =>
+        JSON.parse(stableJson({
+          name: tool.name,
+          description: tool.description,
+          input_schema: tool.inputSchema,
+        }))
+      ),
       max_tokens: maxOutputTokens,
     }
 
