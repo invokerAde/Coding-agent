@@ -23,11 +23,8 @@ import {
   clearSession,
   listSessions,
   renameSession,
-  appendCompactBoundary,
-  appendSnipBoundary,
-  appendContextCollapseSpan,
+  appendCompactionEvents,
   loadTranscript,
-  loadContextCollapseState,
   forkSession,
   cleanupExpiredSessions,
   listAllProjects,
@@ -60,17 +57,13 @@ import {
 } from './ui.js'
 import type { RuntimeConfig } from './config.js'
 import type { ToolRegistry } from './tool.js'
-import type { ChatMessage, CompressionResult, ModelAdapter } from './types.js'
+import type { ChatMessage, ModelAdapter } from './types.js'
 import type { ContextStats } from './utils/token-estimator.js'
-import { computeContextStats } from './utils/token-estimator.js'
-import { manualCompact } from './compact/manual-compact.js'
-import { snipCompactConversation } from './compact/snipCompact.js'
+import { computeContextStatsFromRuntime } from './utils/token-estimator.js'
 import {
-  applyContextCollapseIfNeeded,
-  createContextCollapseState,
-  type ContextCollapseResult,
-  type ContextCollapseState,
-} from './compact/context-collapse.js'
+  runAutoCompactPipeline,
+  CircuitBreakerStore,
+} from './compact/auto-compact-pipeline.js'
 import {
   createContentReplacementState,
   type ContentReplacementState,
@@ -84,10 +77,10 @@ type TtyAppArgs = {
   cwd: string
   permissions: PermissionManager
   contentReplacementState?: ContentReplacementState
-  contextCollapseState?: ContextCollapseState
   sessionId: string
   alreadySavedCount: number
   resumeTarget?: string | 'picker'
+  circuitBreaker: CircuitBreakerStore
 }
 
 type PendingApproval = {
@@ -139,6 +132,7 @@ type TranscriptEntryDraft =
   | Omit<Extract<TranscriptEntry, { kind: 'assistant' }>, 'id'>
   | Omit<Extract<TranscriptEntry, { kind: 'progress' }>, 'id'>
   | Omit<Extract<TranscriptEntry, { kind: 'tool' }>, 'id'>
+  | Omit<Extract<TranscriptEntry, { kind: 'legacy' }>, 'id'>
 
 function formatRelativeTime(timestamp: number): string {
   const seconds = Math.floor((Date.now() - timestamp) / 1000)
@@ -604,9 +598,10 @@ function renderScreen(args: TtyAppArgs, state: ScreenState): void {
         const title = s.title ? `  ${s.title}` : ''
         const ago = formatRelativeTime(s.updatedAt)
         const deleteTag = state.sessionPicker!.deleteConfirmIndex === i ? '  [DELETE? Press d again to confirm]' : ''
-        return `${marker}${s.id}${title}  ${s.messageCount} messages  ${ago}${deleteTag}`
+        const legacyTag = s.legacy ? '  [LEGACY — cannot resume]' : ''
+        return `${marker}${s.id}${title}  ${s.messageCount} messages  ${ago}${deleteTag}${legacyTag}`
       })
-      const body = `Select a session to resume:\n\n${lines.join('\n')}\n\n↑/↓ to select, Enter to resume, d to delete, Tab for all projects, Esc to cancel`
+      const body = `Select a session to resume:\n\n${lines.join('\n')}\n\n↑/↓ to select, Enter to resume, d to delete, Tab for all projects, Esc to cancel\nLegacy sessions (created before the context model upgrade) cannot be resumed.`
       console.log(renderPanel('sessions', body))
     }
     console.log('')
@@ -678,30 +673,6 @@ async function refreshCompilerDeps(args: TtyAppArgs): Promise<CompilerDeps> {
   return buildCompilerDeps(args)
 }
 
-function retainedMessagesAfterCompact(result: CompressionResult): ChatMessage[] {
-  return result.messages.filter(message => message !== result.summary)
-}
-
-async function persistContextCollapseResult(
-  args: TtyAppArgs,
-  result: ContextCollapseResult,
-): Promise<number> {
-  const spans = result.spans.length > 0
-    ? result.spans
-    : result.span
-      ? [result.span]
-      : []
-
-  for (const span of spans) {
-    await appendContextCollapseSpan(args.cwd, args.sessionId, span)
-  }
-
-  return spans.reduce(
-    (sum, span) => sum + Math.max(0, span.tokensBefore - span.tokensAfter),
-    0,
-  )
-}
-
 async function executeToolShortcut(
   args: TtyAppArgs,
   state: ScreenState,
@@ -759,11 +730,16 @@ async function resumeSession(
   state: ScreenState,
   sessionId: string,
   loaded: ChatMessage[],
+  circuitBreakerState?: import('./types.js').CircuitBreakerState,
 ): Promise<void> {
   args.sessionId = sessionId
   await refreshSystemPrompt(args)
   args.sessionMessages.length = 0
   args.sessionMessages.push(...loaded)
+
+  if (circuitBreakerState) {
+    args.circuitBreaker = new CircuitBreakerStore(circuitBreakerState)
+  }
   state.transcript = []
   const persistedTranscript = await loadTranscript(args.cwd, sessionId)
   if (persistedTranscript && persistedTranscript.length > 0) {
@@ -788,11 +764,6 @@ async function resumeSession(
           kind: 'assistant',
           body: `[Context summary: ${msg.compressedCount} messages compressed]`,
         })
-      } else if (msg.role === 'snip_boundary') {
-        pushTranscriptEntry(state, {
-          kind: 'assistant',
-          body: `Snipped earlier context: removed ${msg.removedCount} messages, freed ~${Math.round(msg.tokensFreed)} tokens.`,
-        })
       }
     }
   }
@@ -801,9 +772,6 @@ async function resumeSession(
     body: `Session ${sessionId} resumed (${loaded.length} messages loaded).`,
   })
   args.alreadySavedCount = loaded.length
-  args.contextCollapseState =
-    await loadContextCollapseState(args.cwd, sessionId) ??
-    createContextCollapseState()
   state.transcriptScrollOffset = 0
 }
 
@@ -824,120 +792,7 @@ async function handleInput(
   if (!input) return false
   if (input === '/exit') return true
 
-  // /collapse: persistent model-visible projection; original transcript remains intact
-  if (input === '/collapse') {
-    const model = args.runtime?.model ?? ''
-    if (!model) {
-      pushTranscriptEntry(state, {
-        kind: 'assistant',
-        body: 'No model configured. Cannot collapse context.',
-      })
-      return false
-    }
-
-    state.isBusy = true
-    state.status = 'Collapsing context...'
-    state.compressionStatus = 'collapsing...'
-    rerender()
-    try {
-      const deps = await refreshCompilerDeps(args)
-      const compileResult = compileContextRuntime(args.sessionMessages, deps)
-      const modelMessages = compileResult.messages
-
-      const result = await applyContextCollapseIfNeeded(
-        modelMessages,
-        model,
-        args.model,
-        args.contextCollapseState ?? createContextCollapseState(),
-        {
-          utilizationThreshold: 0,
-          reason: 'manual',
-        },
-      )
-      args.contextCollapseState = result.state
-      state.contextStats = computeContextStats(result.messages, model)
-
-      if (result.collapsed) {
-        const savedTokens = await persistContextCollapseResult(args, result)
-        const spanCount = result.spans.length
-        state.compressionStatus = `collapse saved ~${Math.round(savedTokens)} tokens`
-        const l3Count = compileResult.messages.length - args.sessionMessages.length
-        args.sessionMessages.length = 0
-        args.sessionMessages.push(...result.messages.slice(l3Count))
-        pushTranscriptEntry(state, {
-          kind: 'assistant',
-          body: `Context collapse projected ${spanCount} span${spanCount === 1 ? '' : 's'} into model-visible summaries. Original transcript is preserved.`,
-        })
-      } else {
-        state.compressionStatus = result.state.enabled ? 'nothing safe to collapse' : 'collapse disabled'
-        pushTranscriptEntry(state, {
-          kind: 'assistant',
-          body: result.state.enabled
-            ? 'Nothing safe to collapse.'
-            : 'Context collapse is disabled after repeated summary failures.',
-        })
-      }
-    } catch (error) {
-      state.compressionStatus = null
-      const message = error instanceof Error ? error.message : String(error)
-      pushTranscriptEntry(state, {
-        kind: 'assistant',
-        body: `Context collapse failed: ${message}`,
-      })
-    } finally {
-      state.isBusy = false
-      state.status = null
-      state.transcriptScrollOffset = 0
-      setTimeout(() => {
-        state.compressionStatus = null
-        rerender()
-      }, 5000)
-    }
-    return false
-  }
-
-  // /snip: deterministic middle-context removal without calling the model
-  if (input === '/snip') {
-    const model = args.runtime?.model ?? ''
-    const deps = await refreshCompilerDeps(args)
-    const compileResult = compileContextRuntime(args.sessionMessages, deps)
-    const modelMessages = compileResult.messages
-    const stats = computeContextStats(modelMessages, model)
-    const result = await snipCompactConversation({
-      messages: modelMessages,
-      contextStats: stats,
-      modelContextWindow: stats.effectiveInput,
-    })
-
-    if (!result.didSnip || result.boundaryMessage?.role !== 'snip_boundary') {
-      pushTranscriptEntry(state, {
-        kind: 'assistant',
-        body: 'Nothing safe to snip.',
-      })
-      return false
-    }
-
-    await appendSnipBoundary(args.cwd, args.sessionId, result.boundaryMessage)
-    const l3Count = compileResult.messages.length - args.sessionMessages.length
-    args.sessionMessages.length = 0
-    args.sessionMessages.push(...result.messages.slice(l3Count))
-    args.alreadySavedCount = 0
-    args.contextCollapseState = createContextCollapseState()
-    state.contextStats = computeContextStats(args.sessionMessages, model)
-    state.compressionStatus = `snip saved ~${Math.round(result.tokensFreed)} tokens`
-    state.transcriptScrollOffset = 0
-    pushTranscriptEntry(state, {
-      kind: 'assistant',
-      body: `Snipped earlier context: removed ${result.removedMessageIds.length} messages, freed ~${Math.round(result.tokensFreed)} tokens.`,
-    })
-    setTimeout(() => {
-      state.compressionStatus = null
-      rerender()
-    }, 5000)
-    return false
-  }
-
-  // /compact: manual context compression
+  // /compact: context compression via unified auto-compact pipeline
   if (input === '/compact') {
     if (args.sessionMessages.length <= 2) {
       pushTranscriptEntry(state, {
@@ -959,37 +814,36 @@ async function handleInput(
     state.compressionStatus = 'compressing...'
     rerender()
     try {
-      const deps = await refreshCompilerDeps(args)
-      const compileResult = compileContextRuntime(args.sessionMessages, deps)
-      const modelMessages = compileResult.messages
-
-      const result = await manualCompact(modelMessages, args.model)
+      await refreshCompilerDeps(args)
+      const result = await runAutoCompactPipeline(
+        args.sessionMessages,
+        model,
+        args.model,
+        'manual',
+        args.circuitBreaker,
+      )
       if (result) {
-        const summaryText = typeof result.summary.content === 'string' ? result.summary.content : ''
-        await appendCompactBoundary(
+        await appendCompactionEvents(
           args.cwd,
           args.sessionId,
-          summaryText,
-          'manual',
-          result.tokensBefore,
-          result.tokensAfter,
-          retainedMessagesAfterCompact(result),
+          result,
         )
-        const l3Count = compileResult.messages.length - args.sessionMessages.length
         args.sessionMessages.length = 0
-        args.sessionMessages.push(...result.messages.slice(l3Count))
+        args.sessionMessages.push(...result.messages)
         args.alreadySavedCount = args.sessionMessages.length - 1
-        args.contextCollapseState = createContextCollapseState()
+        args.circuitBreaker.reset()
         const savedPct = Math.round((1 - result.tokensAfter / result.tokensBefore) * 100)
         const savedTokens = result.tokensBefore - result.tokensAfter
         state.compressionStatus = `ctx -${savedPct}% (saved ${savedTokens >= 1000 ? `${Math.round(savedTokens / 1000)}K` : savedTokens} tokens)`
-        state.contextStats = computeContextStats(args.sessionMessages, model)
+        const deps = buildCompilerDeps(args)
+        const compiled = compileContextRuntime(args.sessionMessages, deps)
+        state.contextStats = computeContextStatsFromRuntime(compiled, model, args.sessionMessages)
         pushTranscriptEntry(state, {
           kind: 'assistant',
-          body: `Context compressed: ${result.removedCount} messages summarized. ${savedPct}% reduction (${savedTokens >= 1000 ? `${Math.round(savedTokens / 1000)}K` : savedTokens} tokens saved).`,
+          body: `Context compressed: ${result.removedCount} messages summarized. ${savedPct}% reduction (${savedTokens >= 1000 ? `${Math.round(savedTokens / 1000)}K` : savedTokens} tokens saved).${result.ptlRecoveryAttempts > 0 ? ` PTL retries: ${result.ptlRecoveryAttempts}.` : ''}`,
         })
       } else {
-        state.compressionStatus = 'compression failed'
+        state.compressionStatus = 'nothing to compress'
         pushTranscriptEntry(state, {
           kind: 'assistant',
           body: 'Could not compress further. The conversation may already be minimal.',
@@ -1006,12 +860,29 @@ async function handleInput(
       state.isBusy = false
       state.status = null
       state.transcriptScrollOffset = 0
-      // Clear compression status after a delay (will be reset on next render cycle)
       setTimeout(() => {
         state.compressionStatus = null
         rerender()
       }, 5000)
     }
+    return false
+  }
+
+  // /snip: redirect to /compact
+  if (input === '/snip') {
+    pushTranscriptEntry(state, {
+      kind: 'assistant',
+      body: '/snip has been merged into /compact. Use /compact for context compression.',
+    })
+    return false
+  }
+
+  // /collapse: no longer a standalone command
+  if (input === '/collapse') {
+    pushTranscriptEntry(state, {
+      kind: 'assistant',
+      body: '/collapse has been merged into /compact. Use /compact for context compression.',
+    })
     return false
   }
 
@@ -1066,34 +937,38 @@ async function handleInput(
       if (!selectedId) return false
 
       const loaded = await loadSession(args.cwd, selectedId)
-      if (!loaded || loaded.length === 0) {
+      if (!loaded.ok) {
         pushTranscriptEntry(state, {
           kind: 'assistant',
-          body: `Session ${selectedId} not found.`,
+          body: loaded.reason === 'legacy_unavailable'
+            ? `Session ${selectedId} was created with an older version of MiniCode and cannot be resumed.`
+            : `Session ${selectedId} not found.`,
         })
         return false
       }
-      await resumeSession(args, state, selectedId, loaded)
+      await resumeSession(args, state, selectedId, loaded.messages, loaded.circuitBreakerState)
       return false
     }
 
     // Direct resume by id
     const loaded = await loadSession(args.cwd, sessionIdArg)
-    if (!loaded || loaded.length === 0) {
+    if (!loaded.ok) {
       pushTranscriptEntry(state, {
         kind: 'assistant',
-        body: `Session ${sessionIdArg} not found.`,
+        body: loaded.reason === 'legacy_unavailable'
+          ? `Session ${sessionIdArg} was created with an older version of MiniCode and cannot be resumed.`
+          : `Session ${sessionIdArg} not found.`,
       })
       return false
     }
-    await resumeSession(args, state, sessionIdArg, loaded)
+    await resumeSession(args, state, sessionIdArg, loaded.messages, loaded.circuitBreakerState)
     return false
   }
 
   if (input === '/new') {
     args.sessionId = crypto.randomUUID().slice(0, 8)
     args.alreadySavedCount = 0
-    args.contextCollapseState = createContextCollapseState()
+    args.circuitBreaker = new CircuitBreakerStore()
     state.transcript = []
     args.sessionMessages.length = 0
     await refreshSystemPrompt(args)
@@ -1116,7 +991,7 @@ async function handleInput(
     }
     args.sessionId = newId
     args.alreadySavedCount = args.sessionMessages.length - 1
-    args.contextCollapseState = createContextCollapseState()
+    args.circuitBreaker = new CircuitBreakerStore()
     state.transcriptScrollOffset = 0
     pushTranscriptEntry(state, {
       kind: 'assistant',
@@ -1204,58 +1079,26 @@ async function handleInput(
       cwd: args.cwd,
       permissions: args.permissions,
       modelName: args.runtime?.model ?? '',
+      circuitBreaker: args.circuitBreaker,
       contentReplacementState: args.contentReplacementState,
-      contextCollapseState: args.contextCollapseState,
       onContextStats(stats) {
         state.contextStats = stats
         rerender()
       },
-      async onAutoCompact(result) {
+      async onCompacted(result) {
         const savedPct = Math.round((1 - result.tokensAfter / result.tokensBefore) * 100)
         const savedTokens = result.tokensBefore - result.tokensAfter
         state.compressionStatus = `ctx -${savedPct}% (saved ${savedTokens >= 1000 ? `${Math.round(savedTokens / 1000)}K` : savedTokens} tokens)`
         pushTranscriptEntry(state, {
           kind: 'assistant',
-          body: `Context auto-compressed: ${result.removedCount} messages summarized.`,
+          body: `Context compressed: ${result.removedCount} messages summarized. ${savedPct}% reduction (${savedTokens >= 1000 ? `${Math.round(savedTokens / 1000)}K` : savedTokens} tokens saved).${result.ptlRecoveryAttempts > 0 ? ` PTL retries: ${result.ptlRecoveryAttempts}.` : ''}`,
         })
-        const summaryText = typeof result.summary.content === 'string' ? result.summary.content : ''
-        await appendCompactBoundary(
+        await appendCompactionEvents(
           args.cwd,
           args.sessionId,
-          summaryText,
-          'auto',
-          result.tokensBefore,
-          result.tokensAfter,
-          retainedMessagesAfterCompact(result),
+          result,
         )
         args.alreadySavedCount = result.messages.length - 1
-        state.transcriptScrollOffset = 0
-        setTimeout(() => {
-          state.compressionStatus = null
-          rerender()
-        }, 5000)
-      },
-      async onContextCollapse(result) {
-        if (result.collapsed) {
-          const savedTokens = await persistContextCollapseResult(args, result)
-          state.compressionStatus = `collapse saved ~${Math.round(savedTokens)} tokens`
-          rerender()
-          setTimeout(() => {
-            state.compressionStatus = null
-            rerender()
-          }, 5000)
-        }
-      },
-      async onSnipCompact(result) {
-        if (result.boundaryMessage?.role === 'snip_boundary') {
-          await appendSnipBoundary(args.cwd, args.sessionId, result.boundaryMessage)
-        }
-        args.alreadySavedCount = 0
-        state.compressionStatus = `snip saved ~${Math.round(result.tokensFreed)} tokens`
-        pushTranscriptEntry(state, {
-          kind: 'assistant',
-          body: `Snipped earlier context: removed ${result.removedMessageIds.length} messages, freed ~${Math.round(result.tokensFreed)} tokens.`,
-        })
         state.transcriptScrollOffset = 0
         setTimeout(() => {
           state.compressionStatus = null
@@ -1485,8 +1328,6 @@ export async function runTtyApp(args: TtyAppArgs): Promise<void> {
     ...args,
     contentReplacementState:
       args.contentReplacementState ?? createContentReplacementState(),
-    contextCollapseState:
-      args.contextCollapseState ?? createContextCollapseState(),
     permissions: new PermissionManager(
       args.cwd,
       createPermissionPromptHandler(state, () => renderScreen(permissionArgs, state)),
@@ -1808,6 +1649,17 @@ export async function runTtyApp(args: TtyAppArgs): Promise<void> {
           if (event.kind === 'key' && event.name === 'return') {
             const picker = state.sessionPicker
             const selected = picker.sessions[picker.selectedIndex]
+            if (selected?.legacy) {
+              pushTranscriptEntry(state, {
+                kind: 'legacy',
+                body: `Session ${selected.id} was created with an older version of MiniCode and cannot be resumed. Press d to delete it.`,
+              })
+              state.sessionPicker = null
+              state.status = null
+              picker.resolve(null)
+              renderScreen(permissionArgs, state)
+              return
+            }
             const id = selected?.id ?? null
             state.sessionPicker = null
             state.status = null

@@ -1,27 +1,20 @@
 import type { ToolRegistry } from './tool.js'
 import type {
   ChatMessage,
-  CompressionResult,
   ModelAdapter,
   ProviderThinkingBlock,
   ProviderUsage,
 } from './types.js'
 import type { PermissionManager } from './permissions.js'
-import { compileContextRuntime, type CompilerDeps } from './context-compiler.js'
+import { compileContextRuntime, toContextBudgetInput, type CompilerDeps } from './context-compiler.js'
 import type { CompiledContextRuntime } from './types.js'
-import { microcompact } from './compact/microcompact.js'
-import { autoCompact } from './compact/auto-compact.js'
 import {
-  applyContextCollapseIfNeeded,
-  createContextCollapseState,
-  type ContextCollapseResult,
-  type ContextCollapseState,
-} from './compact/context-collapse.js'
-import {
-  snipCompactConversation,
-  type SnipCompactResult,
-} from './compact/snipCompact.js'
-import { computeContextStats } from './utils/token-estimator.js'
+  runAutoCompactPipeline,
+  shouldAutoCompact,
+  CircuitBreakerStore,
+} from './compact/auto-compact-pipeline.js'
+import type { AutoCompactPipelineResult } from './compact/auto-compact-pipeline.js'
+import { computeContextStatsFromRuntime } from './utils/token-estimator.js'
 import {
   applyToolResultBudget,
   createContentReplacementState,
@@ -54,18 +47,9 @@ function shouldTreatAssistantAsProgress(args: {
   content: string
   sawToolResultThisTurn: boolean
 }): boolean {
-  if (args.kind === 'progress') {
-    return true
-  }
-
-  if (args.kind === 'final') {
-    return false
-  }
-
-  if (!args.sawToolResultThisTurn) {
-    return false
-  }
-
+  if (args.kind === 'progress') return true
+  if (args.kind === 'final') return false
+  if (!args.sawToolResultThisTurn) return false
   return false
 }
 
@@ -97,19 +81,15 @@ function isRecoverableThinkingStop(args: {
   blockTypes?: string[]
   ignoredBlockTypes?: string[]
 }): boolean {
-  if (!args.isEmpty) {
-    return false
-  }
-
-  if (args.stopReason !== 'pause_turn' && args.stopReason !== 'max_tokens') {
-    return false
-  }
-
+  if (!args.isEmpty) return false
+  if (args.stopReason !== 'pause_turn' && args.stopReason !== 'max_tokens') return false
   return (
     (args.blockTypes ?? []).includes('thinking') ||
     (args.ignoredBlockTypes ?? []).includes('thinking')
   )
 }
+
+export type { AutoCompactPipelineResult }
 
 export async function runAgentTurn(args: {
   model: ModelAdapter
@@ -120,17 +100,15 @@ export async function runAgentTurn(args: {
   permissions?: PermissionManager
   maxSteps?: number
   modelName?: string
+  circuitBreaker?: CircuitBreakerStore
   onToolStart?: (toolName: string, input: unknown) => void
   onToolResult?: (toolName: string, output: string, isError: boolean) => void
   onAssistantMessage?: (content: string) => void
   onProgressMessage?: (content: string) => void
-  onAutoCompact?: (result: CompressionResult) => void | Promise<void>
-  onSnipCompact?: (result: SnipCompactResult) => void | Promise<void>
-  onContextCollapse?: (result: ContextCollapseResult) => void | Promise<void>
+  onCompacted?: (result: AutoCompactPipelineResult) => void | Promise<void>
   onContextStats?: (stats: import('./utils/token-estimator.js').ContextStats) => void
   onCompiledRuntime?: (runtime: import('./types.js').CompiledContextRuntime) => void | Promise<void>
   contentReplacementState?: ContentReplacementState
-  contextCollapseState?: ContextCollapseState
 }): Promise<{ sessionMessages: ChatMessage[]; runtime: CompiledContextRuntime }> {
   const maxSteps = args.maxSteps
   const modelName = args.modelName ?? ''
@@ -139,20 +117,9 @@ export async function runAgentTurn(args: {
   let recoverableThinkingRetryCount = 0
   let toolErrorCount = 0
   let sawToolResultThisTurn = false
-  let snippedThisTurn = false
+  let compactedThisTurn = false
   const contentReplacementState =
     args.contentReplacementState ?? createContentReplacementState()
-  let contextCollapseState =
-    args.contextCollapseState ?? createContextCollapseState()
-
-  const replaceContextCollapseState = (nextState: ContextCollapseState) => {
-    contextCollapseState = nextState
-    if (args.contextCollapseState) {
-      args.contextCollapseState.spans = [...nextState.spans]
-      args.contextCollapseState.enabled = nextState.enabled
-      args.contextCollapseState.consecutiveFailures = nextState.consecutiveFailures
-    }
-  }
 
   const pushContinuationPrompt = (content: string) => {
     sessionMessages = [
@@ -191,77 +158,47 @@ export async function runAgentTurn(args: {
     let latestStats: import('./utils/token-estimator.js').ContextStats | null = null
 
     if (modelName) {
-      latestStats = computeContextStats(modelMessages, modelName, runtime.sections)
+      latestStats = computeContextStatsFromRuntime(runtime, modelName, sessionMessages)
 
-      if (!snippedThisTurn) {
-        const snipResult = await snipCompactConversation({
-          messages: modelMessages,
-          contextStats: latestStats,
-          modelContextWindow: latestStats.effectiveInput,
-        })
-        if (snipResult.didSnip) {
-          const l3Count = runtime.messages.length - sessionMessages.length
-          sessionMessages = snipResult.messages.slice(l3Count)
-          snippedThisTurn = true
-          await args.onSnipCompact?.(snipResult)
-          runtime = compileCurrent()
-          modelMessages = runtime.messages
-          latestStats = computeContextStats(modelMessages, modelName, runtime.sections)
-          args.onContextStats?.(latestStats)
+      // Auto-compact trigger is based on total L1+L2+L3+L4 budget pressure,
+      // but the pipeline only compresses L4 (sessionMessages).
+      if (!compactedThisTurn) {
+        const budgetInput = toContextBudgetInput(runtime, sessionMessages)
+        const decision = shouldAutoCompact(budgetInput, modelName)
+        if (decision.shouldCompact) {
+          const cb = args.circuitBreaker ?? new CircuitBreakerStore()
+          if (!cb.isOpen) {
+            try {
+              const pipelineResult = await runAutoCompactPipeline(
+                sessionMessages,
+                modelName,
+                args.model,
+                'auto',
+                cb,
+              )
+              if (pipelineResult) {
+                sessionMessages = pipelineResult.messages
+                compactedThisTurn = true
+                await args.onCompacted?.(pipelineResult)
+                runtime = compileCurrent()
+                modelMessages = runtime.messages
+                latestStats = computeContextStatsFromRuntime(runtime, modelName, sessionMessages)
+                args.onContextStats?.(latestStats)
+              }
+            } catch {
+              if (cb.isOpen) {
+                args.onProgressMessage?.(
+                  'Context compaction circuit breaker opened after repeated failures. ' +
+                  'Use /compact to retry manually, or /clear to start fresh.',
+                )
+              }
+            }
+          }
         }
       }
 
-      const beforeMicrocompact = modelMessages
-      const compacted = microcompact(modelMessages, modelName)
-      if (compacted !== beforeMicrocompact) {
-        const l3Count = runtime.messages.length - sessionMessages.length
-        sessionMessages = compacted.slice(l3Count)
-        runtime = compileCurrent()
-        modelMessages = runtime.messages
-        latestStats = computeContextStats(modelMessages, modelName, runtime.sections)
-        args.onContextStats?.(latestStats)
-      }
-
-      const collapseResult = await applyContextCollapseIfNeeded(
-        modelMessages,
-        modelName,
-        args.model,
-        contextCollapseState,
-      )
-      replaceContextCollapseState(collapseResult.state)
-      const prevMessages = modelMessages
-      modelMessages = collapseResult.messages
-      if (collapseResult.collapsed) {
-        const l3Count = runtime.messages.length - sessionMessages.length
-        sessionMessages = collapseResult.messages.slice(l3Count)
-        await args.onContextCollapse?.(collapseResult)
-        runtime = compileCurrent()
-        modelMessages = runtime.messages
-        latestStats = computeContextStats(modelMessages, modelName, runtime.sections)
-        args.onContextStats?.(latestStats)
-      } else if (modelMessages !== prevMessages) {
-        latestStats = computeContextStats(modelMessages, modelName, runtime.sections)
-        args.onContextStats?.(latestStats)
-      }
-    }
-
-    // AutoCompact: LLM-based compression when context is critical (first step only)
-    if (step === 0 && modelName) {
-      latestStats = latestStats ?? computeContextStats(modelMessages, modelName, runtime.sections)
-      args.onContextStats?.(latestStats)
-      if (latestStats.warningLevel === 'critical' || latestStats.warningLevel === 'blocked') {
-        const result = await autoCompact(modelMessages, modelName, args.model)
-        if (result) {
-          const l3Count = runtime.messages.length - sessionMessages.length
-          sessionMessages = result.messages.slice(l3Count)
-          runtime = compileCurrent()
-          modelMessages = runtime.messages
-          replaceContextCollapseState(createContextCollapseState())
-          await args.onAutoCompact?.(result)
-          latestStats = computeContextStats(modelMessages, modelName, runtime.sections)
-          args.onContextStats?.(latestStats)
-        }
-      }
+      // Manual compaction can still work even when circuit breaker is open
+      // (triggered via /compact command which calls runAutoCompactPipeline directly)
     }
 
     const next = await args.model.next(modelMessages)

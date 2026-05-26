@@ -1,4 +1,4 @@
-import type { ChatMessage, ContextSection, ProviderUsage } from '../types.js'
+import type { ChatMessage, CompiledContextRuntime, ContextSection, ProviderUsage } from '../types.js'
 import { getModelContextWindow } from './model-context.js'
 
 export type TokenAccountingSource =
@@ -48,7 +48,10 @@ const CHARS_PER_TOKEN: Record<string, number> = {
   assistant_tool_call: 2.5,
   tool_result: 2.0,
   context_summary: 3.5,
-  snip_boundary: 3.5,
+}
+
+export function estimateStringTokens(text: string): number {
+  return Math.ceil(text.length / 3.5)
 }
 
 const CLEAR_MARKER = '[Output cleared for context space]'
@@ -75,8 +78,6 @@ function messageContentLength(message: ChatMessage): number {
     case 'tool_result':
       return message.content.length
     case 'context_summary':
-      return message.content.length
-    case 'snip_boundary':
       return message.content.length
     default:
       return 0
@@ -182,47 +183,50 @@ export function markProviderUsageStale(
   return message
 }
 
-export function computeContextStats(
-  messages: ChatMessage[],
+import { computeContextBudgetResult, pressureLevelToWarningLevel, type ContextBudgetInput } from './context-budget.js'
+
+export function computeContextStatsFromRuntime(
+  runtime: CompiledContextRuntime,
   model: string,
-  sections?: ContextSection[],
+  sessionMessages: ChatMessage[],
 ): ContextStats {
-  const window = getModelContextWindow(model)
-  const accounting = tokenCountWithEstimation(messages)
-  const utilization = Math.min(1, accounting.totalTokens / window.effectiveInput)
-
-  let warningLevel: ContextStats['warningLevel']
-  if (utilization >= 0.95) {
-    warningLevel = 'blocked'
-  } else if (utilization >= 0.85) {
-    warningLevel = 'critical'
-  } else if (utilization >= 0.50) {
-    warningLevel = 'warning'
-  } else {
-    warningLevel = 'normal'
+  const input: ContextBudgetInput = {
+    l1SystemString: runtime.l1StaticLedger,
+    l2DynamicString: runtime.l2DynamicEnvironment,
+    l3Messages: runtime.messages.filter(m => m.role === 'user' && m.isMeta),
+    l4SessionMessages: sessionMessages,
   }
-
-  const result: ContextStats = {
-    estimatedTokens: accounting.estimatedTokens,
-    totalTokens: accounting.totalTokens,
-    providerUsageTokens: accounting.providerUsageTokens,
+  const result = computeContextBudgetResult(input, model)
+  const window = getModelContextWindow(model)
+  return {
+    estimatedTokens: result.estimatedTokens,
+    totalTokens: result.currentTokens,
+    providerUsageTokens: result.providerUsageTokens,
     contextWindow: window.contextWindow,
     effectiveInput: window.effectiveInput,
-    utilization,
-    warningLevel,
-    accounting,
+    utilization: result.utilization,
+    warningLevel: pressureLevelToWarningLevel(result.pressureLevel),
+    accounting: {
+      totalTokens: result.currentTokens,
+      providerUsageTokens: result.providerUsageTokens,
+      estimatedTokens: result.estimatedTokens,
+      source: result.source,
+      isExact: result.source === 'provider_usage',
+    },
+    sections: runtime.sections.map(s => ({ ...s })),
   }
+}
 
-  if (sections && sections.length > 0) {
-    result.sections = sections.map(s => ({
-      name: s.name,
-      layer: s.layer,
-      tokensEstimate: s.tokensEstimate,
-      contentSummary: s.contentSummary,
-    }))
-  }
-
-  return result
+/**
+ * @deprecated Use computeContextBudgetResult from context-budget.ts directly,
+ * or computeContextStatsFromRuntime for UI compatibility.
+ */
+export function computeContextStats(
+  runtime: CompiledContextRuntime,
+  model: string,
+  sessionMessages: ChatMessage[],
+): ContextStats {
+  return computeContextStatsFromRuntime(runtime, model, sessionMessages)
 }
 
 export { CLEAR_MARKER }

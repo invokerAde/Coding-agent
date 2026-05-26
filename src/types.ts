@@ -38,6 +38,7 @@ export type ChatMessage =
       toolName: string
       content: string
       isError: boolean
+      cleared?: boolean
     } & MessageIdentity)
   | ({
       role: 'context_summary'
@@ -46,12 +47,23 @@ export type ChatMessage =
       timestamp: number
     } & MessageIdentity)
   | ({
-      role: 'snip_boundary'
+      role: 'state_reinjection'
       content: string
-      removedMessageIds: string[]
-      removedCount: number
-      tokensFreed: number
-      timestamp: number
+      plan?: string
+      activeFiles?: string[]
+      toolState?: string
+    } & MessageIdentity)
+  | ({
+      role: 'dehydrated_placeholder'
+      content: string
+      originalType: string
+      placeholderFor: string
+    } & MessageIdentity)
+  | ({
+      role: 'media_placeholder'
+      content: string
+      originalType: string
+      placeholderFor: string
     } & MessageIdentity)
 
 export type ToolCall = {
@@ -89,14 +101,6 @@ export interface ModelAdapter {
   next(messages: ChatMessage[]): Promise<AgentStep>
 }
 
-export type CompressionResult = {
-  messages: ChatMessage[]
-  summary: Extract<ChatMessage, { role: 'context_summary' }>
-  removedCount: number
-  tokensBefore: number
-  tokensAfter: number
-}
-
 export type ContextSection = {
   name: string
   layer: 1 | 2 | 3 | 4
@@ -106,6 +110,96 @@ export type ContextSection = {
 
 export type CompiledContextRuntime = {
   system: string
+  l1StaticLedger: string
+  l2DynamicEnvironment: string
   messages: ChatMessage[]
   sections: ContextSection[]
+  compactionScope: 'L4-only'
 }
+
+// ── Unified Budget & Trigger Types ──
+
+export type ContextBudget = {
+  contextWindow: number
+  reservedTokens: number
+  effectiveWindow: number
+  bufferTokens: number
+  autoCompactTrigger: number
+}
+
+export type ContextPressureLevel = 'normal' | 'elevated' | 'critical' | 'exhausted'
+
+export type ContextBudgetResult = {
+  budget: ContextBudget
+  currentTokens: number
+  providerUsageTokens: number
+  estimatedTokens: number
+  source: 'provider_usage' | 'provider_usage_plus_estimate' | 'estimate_only'
+  utilization: number
+  pressureLevel: ContextPressureLevel
+  shouldAutoCompact: boolean
+  sections?: ContextSection[]
+}
+
+// ── Circuit Breaker ──
+
+export type CircuitBreakerState = {
+  consecutiveFailures: number
+  maxFailures: number
+  opened: boolean
+  openedAt?: number
+}
+
+// ── PTL Recovery ──
+
+export type PtlRecoveryState = {
+  attempt: number
+  maxRetries: number
+  onionPeelingRatio: number
+  peeledMessageCount: number
+}
+
+// ── Dehydration ──
+
+export type DehydrationStats = {
+  mediaPlaceholdersCreated: number
+  toolResultsCleared: number
+  toolResultsKept: number
+  totalMessagesProcessed: number
+}
+
+// ── State Reinjection ──
+
+export type StateReinjectionPayload = {
+  plan?: string
+  currentPlan?: string
+  activeFiles?: string[]
+  activeFileSnippets?: string
+  toolState?: string
+  agentState?: string
+  nextStep?: string
+}
+
+// ── Auto-Compact Pipeline ──
+
+export type AutoCompactDecision = {
+  shouldCompact: boolean
+  reason: string
+  pressureLevel: ContextPressureLevel
+  currentTokens: number
+  effectiveWindow: number
+}
+
+export type AutoCompactPipelineResult = {
+  messages: ChatMessage[]
+  summary: Extract<ChatMessage, { role: 'context_summary' }>
+  stateReinjection: Extract<ChatMessage, { role: 'state_reinjection' }>
+  tokensBefore: number
+  tokensAfter: number
+  removedCount: number
+  trigger: 'auto' | 'manual'
+  dehydrationStats: DehydrationStats
+  ptlRecoveryAttempts: number
+  circuitBreakerState: CircuitBreakerState
+}
+
