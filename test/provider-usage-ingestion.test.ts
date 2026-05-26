@@ -7,8 +7,7 @@ import { ToolRegistry } from '../src/tool.js'
 
 describe('provider usage ingestion', () => {
   it('stores provider usage from assistant responses for accounting', async () => {
-    const messages: ChatMessage[] = [
-      { role: 'system', content: 'System' },
+    const sessionMessages: ChatMessage[] = [
       { role: 'user', content: 'Hello' },
     ]
     const adapter: ModelAdapter = {
@@ -29,13 +28,14 @@ describe('provider usage ingestion', () => {
     const result = await runAgentTurn({
       model: adapter,
       tools: new ToolRegistry([]),
-      messages,
+      sessionMessages,
+      compilerDeps: { cwd: process.cwd(), permissionSummary: [], skills: [], mcpServers: [], ephemeralKnowledge: [] },
       cwd: process.cwd(),
     })
-    const accounting = tokenCountWithEstimation(result)
+    const accounting = tokenCountWithEstimation(result.sessionMessages)
 
-    assert.equal(result.at(-1)?.role, 'assistant')
-    assert.equal(result.at(-1)?.role === 'assistant' ? result.at(-1)?.providerUsage?.totalTokens : 0, 50)
+    assert.equal(result.sessionMessages.at(-1)?.role, 'assistant')
+    assert.equal(result.sessionMessages.at(-1)?.role === 'assistant' ? result.sessionMessages.at(-1)?.providerUsage?.totalTokens : 0, 50)
     assert.equal(accounting.source, 'provider_usage')
     assert.equal(accounting.totalTokens, 50)
   })

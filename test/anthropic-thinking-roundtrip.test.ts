@@ -70,15 +70,15 @@ describe('Anthropic thinking block round trip', () => {
       sourceSummary: 'test',
     }
     const adapter = new AnthropicModelAdapter(tools, async () => runtime)
-    const messages: ChatMessage[] = [
-      { role: 'system', content: 'System' },
+    const sessionMessages: ChatMessage[] = [
       { role: 'user', content: 'Summarize this project' },
     ]
 
     await runAgentTurn({
       model: adapter,
       tools,
-      messages,
+      sessionMessages,
+      compilerDeps: { cwd: process.cwd(), permissionSummary: [], skills: [], mcpServers: [], ephemeralKnowledge: [] },
       cwd: process.cwd(),
     })
 
@@ -148,10 +148,10 @@ describe('Anthropic thinking block round trip', () => {
     await runAgentTurn({
       model: adapter,
       tools,
-      messages: [
-        { role: 'system', content: 'System' },
+      sessionMessages: [
         { role: 'user', content: 'Use two tools' },
       ],
+      compilerDeps: { cwd: process.cwd(), permissionSummary: [], skills: [], mcpServers: [], ephemeralKnowledge: [] },
       cwd: process.cwd(),
     })
 
@@ -225,15 +225,15 @@ describe('Anthropic thinking block round trip', () => {
     const firstTurn = await runAgentTurn({
       model: adapter,
       tools,
-      messages: [
-        { role: 'system', content: 'System' },
+      sessionMessages: [
         { role: 'user', content: 'Use a tool then answer' },
       ],
+      compilerDeps: { cwd: process.cwd(), permissionSummary: [], skills: [], mcpServers: [], ephemeralKnowledge: [] },
       cwd: process.cwd(),
     })
 
     await adapter.next([
-      ...firstTurn,
+      ...firstTurn.sessionMessages,
       { role: 'user', content: 'Continue from the answer' },
     ])
 

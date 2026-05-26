@@ -97,7 +97,7 @@ function assertNoToolOrphans(messages: ChatMessage[]): void {
 }
 
 describe('snipCompactConversation', () => {
-  it('does not delete system messages', async () => {
+  it('removes system messages from the result', async () => {
     const messages = makeSnippableConversation()
     const result = await snipCompactConversation({
       messages,
@@ -106,8 +106,7 @@ describe('snipCompactConversation', () => {
     })
 
     assert.equal(result.didSnip, true)
-    assert.equal(result.messages[0]!.role, 'system')
-    assert.equal(result.messages[0]!.content, 'System prompt')
+    assert.equal(result.messages.some(m => m.role === 'system'), false)
   })
 
   it('does not delete context_summary messages', async () => {
@@ -471,11 +470,12 @@ describe('snipCompactConversation', () => {
   })
 
   it('autoCompact uses post-snip stats instead of stale pre-snip usage', async () => {
-    const messages = makeSnippableConversation({
+    const allMessages = makeSnippableConversation({
       oldPairs: 60,
       oldSize: 5_000,
       recentCount: SNIP_KEEP_RECENT_MESSAGES,
     })
+    const sessionMessages = allMessages.filter(m => m.role !== 'system')
     let modelCalls = 0
     let didSnip = false
     const adapter: ModelAdapter = {
@@ -488,7 +488,8 @@ describe('snipCompactConversation', () => {
     const result = await runAgentTurn({
       model: adapter,
       tools: new ToolRegistry([]),
-      messages,
+      sessionMessages,
+      compilerDeps: { cwd: process.cwd(), permissionSummary: [], skills: [], mcpServers: [], ephemeralKnowledge: [] },
       cwd: process.cwd(),
       modelName: 'deepseek-chat',
       maxSteps: 1,
@@ -499,6 +500,6 @@ describe('snipCompactConversation', () => {
 
     assert.equal(didSnip, true)
     assert.equal(modelCalls, 1, 'autoCompact would have made an extra model call')
-    assert.equal(result.at(-1)?.role, 'assistant')
+    assert.equal(result.sessionMessages.at(-1)?.role, 'assistant')
   })
 })
