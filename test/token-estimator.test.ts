@@ -7,6 +7,7 @@ import {
   computeContextStats,
   tokenCountWithEstimation,
 } from '../src/utils/token-estimator.js'
+import { compileContextRuntime, toContextBudgetInput } from '../src/context-compiler.js'
 
 function makeRuntime(messages: ChatMessage[]): CompiledContextRuntime {
   return {
@@ -240,5 +241,24 @@ describe('tokenCountWithEstimation', () => {
     assert.equal(result.stale, true)
     assert.match(result.reason ?? '', /compacted/)
     assert.notEqual(result.totalTokens, 1050)
+  })
+})
+
+describe('toContextBudgetInput', () => {
+  it('returns distinct L1 and L2 strings from CompiledContextRuntime', () => {
+    const runtime = compileContextRuntime([], {
+      cwd: '/test/project',
+      permissionSummary: ['read', 'write'],
+      skills: [],
+      mcpServers: [],
+      model: 'claude-sonnet-4-6',
+      ephemeralKnowledge: [],
+    })
+    const input = toContextBudgetInput(runtime, [])
+    assert.ok(input.l1SystemString.length > 0, 'L1 should be non-empty')
+    assert.ok(input.l2DynamicString.length > 0, 'L2 should be non-empty')
+    assert.notStrictEqual(input.l1SystemString, input.l2DynamicString, 'L1 and L2 should differ')
+    // L1 + '\n\n' + L2 matches runtime.system
+    assert.strictEqual(runtime.system, runtime.l1StaticLedger + '\n\n' + runtime.l2DynamicEnvironment)
   })
 })

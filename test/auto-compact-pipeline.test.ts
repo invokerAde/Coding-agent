@@ -254,6 +254,26 @@ describe('CircuitBreakerStore', () => {
     assert.equal(store.getState().consecutiveFailures, 3)
     assert.equal(store.getState().openedAt, 12345)
   })
+
+  it('tracks justOpened edge transition', () => {
+    const cb = new CircuitBreakerStore()
+    assert.strictEqual(cb.breakerJustOpened, false)
+    // 2 failures should not open
+    cb.recordFailure()
+    cb.recordFailure()
+    assert.strictEqual(cb.isOpen, false)
+    assert.strictEqual(cb.breakerJustOpened, false)
+    // 3rd failure opens — edge should be true
+    cb.recordFailure()
+    assert.strictEqual(cb.isOpen, true)
+    assert.strictEqual(cb.breakerJustOpened, true)
+    // acknowledgeEdge clears the signal
+    cb.acknowledgeEdge()
+    assert.strictEqual(cb.breakerJustOpened, false)
+    // Subsequent failures don't re-trigger edge
+    cb.recordFailure()
+    assert.strictEqual(cb.breakerJustOpened, false)
+  })
 })
 
 describe('Pipeline - Tiny Conversation (no-op)', () => {

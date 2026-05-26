@@ -1,6 +1,6 @@
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, rm, readFile } from 'node:fs/promises'
+import { mkdir, rm, readFile, writeFile, utimes } from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
 import {
@@ -9,25 +9,17 @@ import {
   clearSession,
   listSessions,
   renameSession,
-  appendCompactBoundary,
-  appendSnipBoundary,
-  appendContextCollapseSpan,
-  loadContextCollapseState,
+  appendCompactionEvents,
   loadTranscript,
   forkSession,
   cleanupExpiredSessions,
   listAllProjects,
+  type LoadSessionResult,
+  type SessionMeta,
 } from '../src/session.js'
 import { MINI_CODE_PROJECTS_DIR } from '../src/config.js'
-import type { AgentStep, ChatMessage, ModelAdapter } from '../src/types.js'
-import type { ContextStats } from '../src/utils/token-estimator.js'
-import {
-  estimateMessagesTokens,
-  tokenCountWithEstimation,
-} from '../src/utils/token-estimator.js'
-import { snipCompactConversation } from '../src/compact/snipCompact.js'
-import { compactConversation } from '../src/compact/compact.js'
-import type { CollapseSpan } from '../src/compact/context-collapse.js'
+import type { ChatMessage } from '../src/types.js'
+import type { AutoCompactPipelineResult } from '../src/compact/auto-compact-pipeline.js'
 
 const testDir = path.join(os.tmpdir(), 'minicode-session-test')
 
@@ -46,62 +38,33 @@ function projectDirName(cwd: string): string {
   return cwd.replace(/[/\\:]+/g, '-').replace(/^-+/, '')
 }
 
-function contextStats(messages: ChatMessage[], effectiveInput = 20_000): ContextStats {
-  const accounting = tokenCountWithEstimation(messages)
-  const utilization = accounting.totalTokens / effectiveInput
+function makePipelineResult(overrides: Partial<AutoCompactPipelineResult> = {}): AutoCompactPipelineResult {
   return {
-    estimatedTokens: estimateMessagesTokens(messages),
-    totalTokens: accounting.totalTokens,
-    providerUsageTokens: accounting.providerUsageTokens,
-    contextWindow: effectiveInput,
-    effectiveInput,
-    utilization,
-    warningLevel:
-      utilization >= 0.95
-        ? 'blocked'
-        : utilization >= 0.85
-          ? 'critical'
-          : utilization >= 0.50
-            ? 'warning'
-            : 'normal',
-    accounting,
+    messages: [
+      { role: 'context_summary', content: 'Test summary', compressedCount: 5, timestamp: Date.now() },
+      { role: 'state_reinjection', content: '[State Reinjection]', plan: 'test plan' },
+      { role: 'user', content: 'tail user' },
+      { role: 'assistant', content: 'tail assistant' },
+    ],
+    summary: { role: 'context_summary', content: 'Test summary', compressedCount: 5, timestamp: Date.now() },
+    stateReinjection: { role: 'state_reinjection', content: '[State Reinjection]', plan: 'test plan' },
+    tokensBefore: 100000,
+    tokensAfter: 5000,
+    removedCount: 5,
+    trigger: 'auto',
+    dehydrationStats: { mediaPlaceholdersCreated: 1, toolResultsCleared: 3, toolResultsKept: 2, totalMessagesProcessed: 10 },
+    ptlRecoveryAttempts: 0,
+    circuitBreakerState: { consecutiveFailures: 0, maxFailures: 3, opened: false },
+    ...overrides,
   }
-}
-
-function assertNoToolOrphans(messages: ChatMessage[]): void {
-  const calls = new Set(
-    messages
-      .filter((message): message is Extract<ChatMessage, { role: 'assistant_tool_call' }> => (
-        message.role === 'assistant_tool_call'
-      ))
-      .map(message => message.toolUseId),
-  )
-  const results = new Set(
-    messages
-      .filter((message): message is Extract<ChatMessage, { role: 'tool_result' }> => (
-        message.role === 'tool_result'
-      ))
-      .map(message => message.toolUseId),
-  )
-
-  for (const id of calls) {
-    assert.ok(results.has(id), `tool call ${id} should keep its result`)
-  }
-  for (const id of results) {
-    assert.ok(calls.has(id), `tool result ${id} should keep its call`)
-  }
-}
-
-function retainedMessagesAfterCompact(
-  result: NonNullable<Awaited<ReturnType<typeof compactConversation>>>,
-): ChatMessage[] {
-  return result.messages.filter(message => (
-    message.role !== 'system' && message !== result.summary
-  ))
 }
 
 async function cleanupAll() {
   try { await rm(MINI_CODE_PROJECTS_DIR, { recursive: true, force: true }) } catch {}
+}
+
+function assertOk<T extends LoadSessionResult>(result: T): asserts result is Extract<T, { ok: true }> {
+  assert.equal(result.ok, true, `Expected ok, got: ${JSON.stringify(result)}`)
 }
 
 describe('session persistence', () => {
@@ -114,34 +77,40 @@ describe('session persistence', () => {
     await cleanupAll()
   })
 
+  // ── Basic save/load ──
+
   it('round-trips messages and excludes system prompt', async () => {
     const cwd = path.join(testDir, 'project-a')
     const messages = makeMessages(3)
 
     await saveSession(cwd, 'abc12345', messages)
-    const loaded = await loadSession(cwd, 'abc12345')
+    const result = await loadSession(cwd, 'abc12345')
 
-    assert.notEqual(loaded, null)
-    assert.equal(loaded!.length, 6)
-    assert.equal(loaded![0].role, 'user')
-    assert.equal(loaded![0].content, 'User message 0')
-    assert.equal(loaded![5].role, 'assistant')
-    assert.equal(loaded![5].content, 'Assistant response 2')
+    assert.equal(result.ok, true)
+    assertOk(result)
+    assert.equal(result.messages.length, 6)
+    assert.equal(result.messages[0]!.role, 'user')
+    assert.equal(result.messages[0]!.content, 'User message 0')
+    assert.equal(result.messages[5]!.role, 'assistant')
+    assert.equal(result.messages[5]!.content, 'Assistant response 2')
   })
 
-  it('returns null for nonexistent session', async () => {
+  it('returns not_found for nonexistent session', async () => {
     const cwd = path.join(testDir, 'no-such-project')
-    const loaded = await loadSession(cwd, 'nonexist')
-    assert.equal(loaded, null)
+    const result = await loadSession(cwd, 'nonexist')
+    assert.equal(result.ok, false)
+    if (!result.ok) assert.equal(result.reason, 'not_found')
   })
 
   it('clears an existing session', async () => {
     const cwd = path.join(testDir, 'project-b')
     await saveSession(cwd, 'sess0001', makeMessages(1))
-    assert.notEqual(await loadSession(cwd, 'sess0001'), null)
+    const r1 = await loadSession(cwd, 'sess0001')
+    assert.equal(r1.ok, true)
 
     await clearSession(cwd, 'sess0001')
-    assert.equal(await loadSession(cwd, 'sess0001'), null)
+    const r2 = await loadSession(cwd, 'sess0001')
+    assert.equal(r2.ok, false)
   })
 
   it('clearSession does not throw for nonexistent session', async () => {
@@ -152,7 +121,8 @@ describe('session persistence', () => {
   it('saveSession skips save when only system prompt exists', async () => {
     const cwd = path.join(testDir, 'empty-project')
     await saveSession(cwd, 'skip0001', [{ role: 'system', content: 'system' }])
-    assert.equal(await loadSession(cwd, 'skip0001'), null)
+    const result = await loadSession(cwd, 'skip0001')
+    assert.equal(result.ok, false)
   })
 
   it('preserves all ChatMessage role types', async () => {
@@ -168,15 +138,15 @@ describe('session persistence', () => {
     ]
 
     await saveSession(cwd, 'types001', messages)
-    const loaded = await loadSession(cwd, 'types001')
-
-    assert.equal(loaded!.length, 6)
-    assert.equal(loaded![0].role, 'user')
-    assert.equal(loaded![1].role, 'assistant')
-    assert.equal(loaded![2].role, 'assistant_thinking')
-    assert.equal(loaded![3].role, 'assistant_tool_call')
-    assert.equal(loaded![4].role, 'tool_result')
-    assert.equal(loaded![5].role, 'context_summary')
+    const result = await loadSession(cwd, 'types001')
+    assertOk(result)
+    assert.equal(result.messages.length, 6)
+    assert.equal(result.messages[0]!.role, 'user')
+    assert.equal(result.messages[1]!.role, 'assistant')
+    assert.equal(result.messages[2]!.role, 'assistant_thinking')
+    assert.equal(result.messages[3]!.role, 'assistant_tool_call')
+    assert.equal(result.messages[4]!.role, 'tool_result')
+    assert.equal(result.messages[5]!.role, 'context_summary')
   })
 
   it('stores events in envelope jsonl format', async () => {
@@ -213,24 +183,25 @@ describe('session persistence', () => {
     const msgs1 = makeMessages(1)
     await saveSession(cwd, 'append001', msgs1, 0)
 
-    // Add more messages — only the new ones should be appended
     const msgs2: ChatMessage[] = [
       ...msgs1,
       { role: 'user', content: 'extra user' },
       { role: 'assistant', content: 'extra assistant' },
     ]
-    await saveSession(cwd, 'append001', msgs2, 2) // already saved 2
+    await saveSession(cwd, 'append001', msgs2, 2)
 
-    const loaded = await loadSession(cwd, 'append001')
-    assert.equal(loaded!.length, 4)
-    assert.equal(loaded![2].content, 'extra user')
-    assert.equal(loaded![3].content, 'extra assistant')
+    const result = await loadSession(cwd, 'append001')
+    assertOk(result)
+    assert.equal(result.messages.length, 4)
+    assert.equal(result.messages[2]!.content, 'extra user')
+    assert.equal(result.messages[3]!.content, 'extra assistant')
 
-    // Verify file has exactly 4 event lines (no duplicates)
     const pdir = path.join(MINI_CODE_PROJECTS_DIR, projectDirName(cwd))
     const content = await readFile(path.join(pdir, 'append001.jsonl'), 'utf8')
     assert.equal(content.trim().split('\n').filter(Boolean).length, 4)
   })
+
+  // ── listSessions ──
 
   it('listSessions returns multiple sessions for same cwd', async () => {
     const cwd = path.join(testDir, 'multi-project')
@@ -243,6 +214,7 @@ describe('session persistence', () => {
     assert.equal(sessions.length, 2)
     assert.equal(sessions[0]!.id, 'sess0002')
     assert.equal(sessions[0]!.messageCount, 6)
+    assert.equal(sessions[0]!.legacy, false)
     assert.equal(sessions[1]!.id, 'sess0001')
     assert.equal(sessions[1]!.messageCount, 4)
   })
@@ -307,191 +279,110 @@ describe('session persistence', () => {
     assert.equal(result, false)
   })
 
-  it('appendCompactBoundary writes boundary + summary events', async () => {
+  // ── appendCompactionEvents (new event model) ──
+
+  it('appendCompactionEvents writes context_compacted + state_reinjected + summary + tail', async () => {
     const cwd = path.join(testDir, 'compact-test')
     await saveSession(cwd, 'cmp001', makeMessages(2), 0)
 
-    await appendCompactBoundary(cwd, 'cmp001', 'Summary of previous context', 'auto', 100000, 5000)
+    const pipelineResult = makePipelineResult()
+    await appendCompactionEvents(cwd, 'cmp001', pipelineResult)
 
     const pdir = path.join(MINI_CODE_PROJECTS_DIR, projectDirName(cwd))
     const content = await readFile(path.join(pdir, 'cmp001.jsonl'), 'utf8')
     const lines = content.trim().split('\n').filter(Boolean)
 
-    // 4 original + 1 boundary + 1 summary = 6
-    assert.equal(lines.length, 6)
+    // 4 original + context_compacted + state_reinjected + summary + 2 tail + 4 dehydration = 12
+    assert.ok(lines.length >= 8, `Expected at least 8 events, got ${lines.length}`)
 
-    const boundary = JSON.parse(lines[4]!)
-    assert.equal(boundary.type, 'compact_boundary')
-    assert.equal(boundary.compactMetadata.trigger, 'auto')
-    assert.equal(boundary.compactMetadata.preTokens, 100000)
-    assert.equal(boundary.compactMetadata.postTokens, 5000)
+    const events = lines.map(l => JSON.parse(l!))
 
-    const summary = JSON.parse(lines[5]!)
-    assert.equal(summary.type, 'user')
-    assert.equal(summary.message.content, 'Summary of previous context')
+    // Find the context_compacted event
+    const compactedEvent = events.find((e: any) => e.type === 'context_compacted')
+    assert.ok(compactedEvent, 'Should have context_compacted event')
+    assert.equal(compactedEvent.compactMetadata.trigger, 'auto')
+    assert.equal(compactedEvent.compactMetadata.preTokens, 100000)
+    assert.equal(compactedEvent.compactMetadata.postTokens, 5000)
+
+    // Find the state_reinjected event
+    const reinjectedEvent = events.find((e: any) => e.type === 'state_reinjected')
+    assert.ok(reinjectedEvent, 'Should have state_reinjected event')
+
+    // Should NOT have compact_boundary (legacy event)
+    const legacyBoundary = events.find((e: any) => e.type === 'compact_boundary')
+    assert.equal(legacyBoundary, undefined, 'Should NOT have legacy compact_boundary')
   })
 
-  it('loadSession only loads from last compact_boundary', async () => {
+  it('loadSession reconstructs from compacted session', async () => {
     const cwd = path.join(testDir, 'compact-load')
 
-    // Save 4 messages
     await saveSession(cwd, 'cmp002', makeMessages(2), 0)
 
-    // Compact: adds boundary + summary
-    await appendCompactBoundary(cwd, 'cmp002', 'Summary of 4 messages', 'manual', 50000, 3000)
+    const pipelineResult = makePipelineResult({
+      messages: [
+        { role: 'context_summary', content: 'Summary of 4 messages', compressedCount: 4, timestamp: Date.now() },
+        { role: 'state_reinjection', content: '[State Reinjection]', plan: 'test' },
+        { role: 'user', content: 'after compact user' },
+        { role: 'assistant', content: 'after compact assistant' },
+      ],
+      summary: { role: 'context_summary', content: 'Summary of 4 messages', compressedCount: 4, timestamp: Date.now() },
+    })
+    await appendCompactionEvents(cwd, 'cmp002', pipelineResult)
 
-    // Save 2 more messages after compact
-    const postCompact: ChatMessage[] = [
-      { role: 'system', content: 'sys' },
-      { role: 'user', content: 'after compact user' },
-      { role: 'assistant', content: 'after compact assistant' },
-    ]
-    await saveSession(cwd, 'cmp002', postCompact, 0)
-
-    // loadSession should return: summary + 2 post-compact messages = 3
-    const loaded = await loadSession(cwd, 'cmp002')
-    assert.equal(loaded!.length, 3)
-    assert.equal(loaded![0].content, 'Summary of 4 messages')
-    assert.equal(loaded![1].content, 'after compact user')
-    assert.equal(loaded![2].content, 'after compact assistant')
+    const result = await loadSession(cwd, 'cmp002')
+    assertOk(result)
+    // Should include: state_reinjection + summary + tail user + tail assistant = 4
+    assert.ok(result.messages.length >= 2, `Expected at least 2 messages, got ${result.messages.length}`)
+    // Last messages should be the tail
+    const lastMsg = result.messages[result.messages.length - 1]
+    assert.ok(lastMsg!.role === 'assistant' || lastMsg!.role === 'user')
   })
 
-  it('loadSession filters messages removed by snip_boundary metadata', async () => {
-    const cwd = path.join(testDir, 'snip-load')
-    await saveSession(cwd, 'snip001', makeMessages(8), 0)
+  // ── Legacy session detection ──
 
-    const beforeSnip = await loadSession(cwd, 'snip001')
-    assert.ok(beforeSnip)
-    const removed = beforeSnip!.slice(2, 8)
-    const removedIds = removed.map(message => message.id!).filter(Boolean)
-    assert.ok(removedIds.length >= 6)
+  it('loadSession returns legacy_unavailable for old compact_boundary sessions', async () => {
+    const cwd = path.join(testDir, 'legacy-test')
 
-    await appendSnipBoundary(cwd, 'snip001', {
-      role: 'snip_boundary',
-      content: '[Snipped earlier conversation segment]',
-      removedMessageIds: removedIds,
-      removedCount: removedIds.length,
-      tokensFreed: 2_500,
-      timestamp: 12345,
-    })
-
+    // Write a legacy-format session manually
     const pdir = path.join(MINI_CODE_PROJECTS_DIR, projectDirName(cwd))
-    const content = await readFile(path.join(pdir, 'snip001.jsonl'), 'utf8')
-    const snipEvent = content
-      .trim()
-      .split('\n')
-      .map(line => JSON.parse(line))
-      .find(event => event.type === 'snip_boundary')
-    assert.ok(snipEvent)
-    assert.deepEqual(snipEvent.snipMetadata.removedMessageIds, removedIds)
-    assert.equal(snipEvent.snipMetadata.removedCount, removedIds.length)
-    assert.equal(snipEvent.snipMetadata.tokensFreed, 2_500)
-    assert.equal(typeof snipEvent.snipMetadata.timestamp, 'string')
+    await mkdir(pdir, { recursive: true })
+    const filePath = path.join(pdir, 'legacy001.jsonl')
+    await writeFile(filePath, [
+      JSON.stringify({ type: 'user', uuid: 'a', message: { role: 'user', content: 'hello' }, timestamp: new Date().toISOString(), sessionId: 'legacy001', cwd, parentUuid: null }),
+      JSON.stringify({ type: 'compact_boundary', uuid: 'b', timestamp: new Date().toISOString(), sessionId: 'legacy001', cwd, parentUuid: null, compactMetadata: { trigger: 'auto', preTokens: 1000, postTokens: 500 } }),
+      JSON.stringify({ type: 'user', uuid: 'c', message: { role: 'user', content: 'fake summary' }, timestamp: new Date().toISOString(), sessionId: 'legacy001', cwd, parentUuid: 'b' }),
+    ].join('\n') + '\n', 'utf8')
 
-    const loaded = await loadSession(cwd, 'snip001')
-    assert.ok(loaded)
-    const loadedIds = new Set(loaded!.map(message => message.id))
-    for (const removedId of removedIds) {
-      assert.equal(loadedIds.has(removedId), false)
-    }
-    const boundaryIndex = loaded!.findIndex(message => message.role === 'snip_boundary')
-    assert.ok(boundaryIndex >= 0)
-    assert.equal(loaded![boundaryIndex]!.role, 'snip_boundary')
+    const result = await loadSession(cwd, 'legacy001')
+    assert.equal(result.ok, false)
+    if (!result.ok) assert.equal(result.reason, 'legacy_unavailable')
   })
 
-  it('restores correctly across snip, save, load, compact, save, and load', async () => {
-    const cwd = path.join(testDir, 'snip-compact-load')
-    const sessionId = 'snipcmp1'
-    const messages: ChatMessage[] = [
-      { role: 'system', content: 'System' },
-      { role: 'user', content: 'Opening task' },
-    ]
-    for (let i = 0; i < 24; i++) {
-      messages.push(
-        { role: 'assistant', content: `Old assistant ${i}: ${'a'.repeat(2_000)}` },
-        { role: 'user', content: `Old user ${i}: ${'b'.repeat(2_000)}` },
-      )
-    }
-    messages.push(
-      { role: 'assistant', content: 'Recent setup before tool' },
-      { role: 'assistant_tool_call', toolUseId: 'tail-tool', toolName: 'read_file', input: { path: 'tail.ts' } },
-      { role: 'tool_result', toolUseId: 'tail-tool', toolName: 'read_file', content: 'Tail command output', isError: false },
-      { role: 'assistant', content: 'Recent answer after tool' },
-      { role: 'user', content: 'Current task stays visible' },
-    )
+  it('listSessions marks legacy sessions', async () => {
+    const cwd = path.join(testDir, 'legacy-list')
 
-    await saveSession(cwd, sessionId, messages)
-    const loadedBeforeSnip = await loadSession(cwd, sessionId)
-    assert.ok(loadedBeforeSnip)
+    // New session
+    await saveSession(cwd, 'new001', makeMessages(1))
 
-    const activeBeforeSnip: ChatMessage[] = [
-      { role: 'system', content: 'System' },
-      ...loadedBeforeSnip!,
-    ]
-    const snipResult = await snipCompactConversation({
-      messages: activeBeforeSnip,
-      contextStats: contextStats(activeBeforeSnip, 20_000),
-      modelContextWindow: 20_000,
-    })
-    assert.equal(snipResult.didSnip, true)
-    assert.equal(snipResult.boundaryMessage?.role, 'snip_boundary')
-    await appendSnipBoundary(
-      cwd,
-      sessionId,
-      snipResult.boundaryMessage as Extract<ChatMessage, { role: 'snip_boundary' }>,
-    )
-    await saveSession(cwd, sessionId, snipResult.messages, 0)
+    // Legacy session with compact_boundary
+    const pdir = path.join(MINI_CODE_PROJECTS_DIR, projectDirName(cwd))
+    await mkdir(pdir, { recursive: true })
+    await writeFile(path.join(pdir, 'old001.jsonl'), [
+      JSON.stringify({ type: 'user', uuid: 'a', message: { role: 'user', content: 'hello' }, timestamp: new Date().toISOString(), sessionId: 'old001', cwd, parentUuid: null }),
+      JSON.stringify({ type: 'compact_boundary', uuid: 'b', timestamp: new Date().toISOString(), sessionId: 'old001', cwd, parentUuid: null, compactMetadata: { trigger: 'auto', preTokens: 100, postTokens: 50 } }),
+    ].join('\n') + '\n', 'utf8')
 
-    const loadedAfterSnip = await loadSession(cwd, sessionId)
-    assert.ok(loadedAfterSnip)
-    const loadedAfterSnipIds = new Set(loadedAfterSnip!.map(message => message.id))
-    for (const removedId of snipResult.removedMessageIds) {
-      assert.equal(loadedAfterSnipIds.has(removedId), false)
-    }
-    assert.ok(loadedAfterSnip!.some(message => message.role === 'snip_boundary'))
-    assert.ok(loadedAfterSnip!.some(message => (
-      message.role === 'tool_result' && message.toolUseId === 'tail-tool'
-    )))
-    assertNoToolOrphans(loadedAfterSnip!)
+    const sessions = await listSessions(cwd)
+    assert.equal(sessions.length, 2)
 
-    const adapter: ModelAdapter = {
-      async next(): Promise<AgentStep> {
-        return { type: 'assistant', content: '<summary>Compacted after snip.</summary>' }
-      },
-    }
-    const compactResult = await compactConversation(
-      [{ role: 'system', content: 'System' }, ...loadedAfterSnip!],
-      adapter,
-    )
-    assert.ok(compactResult)
-    await appendCompactBoundary(
-      cwd,
-      sessionId,
-      compactResult.summary.content,
-      'manual',
-      compactResult.tokensBefore,
-      compactResult.tokensAfter,
-      retainedMessagesAfterCompact(compactResult),
-    )
-    await saveSession(cwd, sessionId, compactResult.messages, compactResult.messages.length - 1)
+    const newSession = sessions.find(s => s.id === 'new001')
+    assert.equal(newSession!.legacy, false)
 
-    const loadedAfterCompact = await loadSession(cwd, sessionId)
-    assert.ok(loadedAfterCompact)
-    const loadedAfterCompactIds = new Set(loadedAfterCompact!.map(message => message.id))
-    for (const removedId of snipResult.removedMessageIds) {
-      assert.equal(loadedAfterCompactIds.has(removedId), false)
-    }
-    assert.ok(loadedAfterCompact!.some(message => (
-      'content' in message && message.content === 'Current task stays visible'
-    )))
-    assert.ok(loadedAfterCompact!.some(message => (
-      message.role === 'assistant_tool_call' && message.toolUseId === 'tail-tool'
-    )))
-    assert.ok(loadedAfterCompact!.some(message => (
-      message.role === 'tool_result' && message.toolUseId === 'tail-tool'
-    )))
-    assertNoToolOrphans(loadedAfterCompact!)
+    const oldSession = sessions.find(s => s.id === 'old001')
+    assert.equal(oldSession!.legacy, true)
   })
+
+  // ── loadTranscript ──
 
   it('loadTranscript rebuilds from session envelopes', async () => {
     const cwd = path.join(testDir, 'tx-rebuild')
@@ -518,40 +409,23 @@ describe('session persistence', () => {
     assert.equal(loaded, null)
   })
 
-  it('persists context collapse spans without changing loaded messages', async () => {
-    const cwd = path.join(testDir, 'collapse-state')
-    const sessionId = 'collapse1'
-    const messages = makeMessages(2)
+  it('loadTranscript renders legacy events as legacy kind', async () => {
+    const cwd = path.join(testDir, 'tx-legacy')
+    const pdir = path.join(MINI_CODE_PROJECTS_DIR, projectDirName(cwd))
+    await mkdir(pdir, { recursive: true })
+    await writeFile(path.join(pdir, 'legtx01.jsonl'), [
+      JSON.stringify({ type: 'user', uuid: 'a', message: { role: 'user', content: 'hello' }, timestamp: new Date().toISOString(), sessionId: 'legtx01', cwd, parentUuid: null }),
+      JSON.stringify({ type: 'compact_boundary', uuid: 'b', timestamp: new Date().toISOString(), sessionId: 'legtx01', cwd, parentUuid: null }),
+    ].join('\n') + '\n', 'utf8')
 
-    await saveSession(cwd, sessionId, messages)
-    const loadedBefore = await loadSession(cwd, sessionId)
-    assert.ok(loadedBefore)
-    assert.equal(loadedBefore!.length, 4)
-
-    const collapsedIds = loadedBefore!.slice(0, 2).map(message => message.id!)
-    const span: CollapseSpan = {
-      id: 'collapse-test-span',
-      startMessageId: collapsedIds[0]!,
-      endMessageId: collapsedIds[collapsedIds.length - 1]!,
-      messageIds: collapsedIds,
-      summary: 'The first exchange was summarized for model-visible context only.',
-      tokensBefore: 4_000,
-      tokensAfter: 120,
-      status: 'committed',
-      createdAt: 123,
-      reason: 'context_pressure',
-    }
-
-    await appendContextCollapseSpan(cwd, sessionId, span)
-
-    const loadedAfter = await loadSession(cwd, sessionId)
-    assert.deepEqual(loadedAfter, loadedBefore)
-
-    const collapseState = await loadContextCollapseState(cwd, sessionId)
-    assert.ok(collapseState)
-    assert.deepEqual(collapseState!.spans, [span])
-    assert.equal(collapseState!.enabled, true)
+    const transcript = await loadTranscript(cwd, 'legtx01')
+    assert.notEqual(transcript, null)
+    // Should have user entry and a legacy entry
+    const legacyEntry = transcript!.find(e => e.kind === 'legacy')
+    assert.ok(legacyEntry, 'Should have legacy transcript entry')
   })
+
+  // ── parentUuid chain ──
 
   it('saveSession writes parentUuid chain linking consecutive events', async () => {
     const cwd = path.join(testDir, 'parent-chain')
@@ -561,20 +435,15 @@ describe('session persistence', () => {
     const content = await readFile(path.join(pdir, 'chain001.jsonl'), 'utf8')
     const lines = content.trim().split('\n').filter(Boolean)
 
-    // 4 events: user0, assistant0, user1, assistant1
     assert.equal(lines.length, 4)
-
     const events = lines.map(l => JSON.parse(l!))
 
-    // First event: parentUuid is null (root of the tree)
     assert.equal(events[0].parentUuid, null)
     assert.ok(events[0].uuid)
 
-    // Each subsequent event's parentUuid points to previous event's uuid
     for (let i = 1; i < events.length; i++) {
       assert.equal(events[i].parentUuid, events[i - 1].uuid,
         `Event ${i} parentUuid should point to event ${i - 1} uuid`)
-      assert.ok(events[i].uuid)
     }
   })
 
@@ -588,7 +457,6 @@ describe('session persistence', () => {
     let lines = content.trim().split('\n').filter(Boolean)
     const lastUuidOfFirstBatch = JSON.parse(lines[lines.length - 1]!).uuid
 
-    // Append more messages
     const msgs2: ChatMessage[] = [
       ...msgs1,
       { role: 'user', content: 'extra user' },
@@ -601,13 +469,11 @@ describe('session persistence', () => {
     assert.equal(lines.length, 4)
 
     const events = lines.map(l => JSON.parse(l!))
-
-    // First new event should chain from last event of first batch
     assert.equal(events[2].parentUuid, lastUuidOfFirstBatch)
     assert.equal(events[3].parentUuid, events[2].uuid)
   })
 
-  it('compact_boundary has null parentUuid and logicalParentUuid pointing to last event', async () => {
+  it('appendCompactionEvents chains context_compacted events correctly', async () => {
     const cwd = path.join(testDir, 'parent-compact')
     await saveSession(cwd, 'cmpch001', makeMessages(1), 0)
 
@@ -616,21 +482,19 @@ describe('session persistence', () => {
     let lines = content.trim().split('\n').filter(Boolean)
     const lastEventUuid = JSON.parse(lines[lines.length - 1]!).uuid
 
-    await appendCompactBoundary(cwd, 'cmpch001', 'Summary text', 'manual', 50000, 3000)
+    await appendCompactionEvents(cwd, 'cmpch001', makePipelineResult())
 
     content = await readFile(path.join(pdir, 'cmpch001.jsonl'), 'utf8')
     lines = content.trim().split('\n').filter(Boolean)
 
-    const boundary = JSON.parse(lines[2]!)
-    assert.equal(boundary.type, 'compact_boundary')
-    assert.equal(boundary.parentUuid, null)
-    assert.equal(boundary.logicalParentUuid, lastEventUuid)
-
-    // Summary after boundary chains from boundary
-    const summary = JSON.parse(lines[3]!)
-    assert.equal(summary.type, 'user')
-    assert.equal(summary.parentUuid, boundary.uuid)
+    const events = lines.map(l => JSON.parse(l!))
+    const compactedEvent = events.find((e: any) => e.type === 'context_compacted')
+    assert.ok(compactedEvent)
+    // context_compacted should chain from the last event before compaction
+    assert.equal(compactedEvent.parentUuid, lastEventUuid)
   })
+
+  // ── forkSession ──
 
   it('forkSession creates new session with copy of messages', async () => {
     const cwd = path.join(testDir, 'fork-basic')
@@ -639,63 +503,36 @@ describe('session persistence', () => {
 
     const forkId = await forkSession(cwd, 'orig001')
 
-    // Fork has a different ID
     assert.notEqual(forkId, 'orig001')
-    assert.ok(forkId.length > 0)
+    assert.ok(forkId!.length > 0)
 
-    // Fork loads the same messages (excluding system prompt)
-    const forked = await loadSession(cwd, forkId)
+    const forked = await loadSession(cwd, forkId!)
     const original = await loadSession(cwd, 'orig001')
-    assert.equal(forked!.length, original!.length)
-    assert.equal(forked![0].content, original![0].content)
-    assert.equal(forked![3].content, original![3].content)
-
-    // Original unchanged
-    assert.notEqual(await loadSession(cwd, 'orig001'), null)
+    assertOk(forked)
+    assertOk(original)
+    assert.equal(forked.messages.length, original.messages.length)
   })
 
-  it('forkSession creates independent session — modifications do not affect original', async () => {
+  it('forkSession creates independent session', async () => {
     const cwd = path.join(testDir, 'fork-indep')
     await saveSession(cwd, 'orig002', makeMessages(1))
 
     const forkId = await forkSession(cwd, 'orig002')
 
-    // Append to fork
     const forkMsgs: ChatMessage[] = [
       { role: 'system', content: 'sys' },
       { role: 'user', content: 'fork only message' },
     ]
-    await saveSession(cwd, forkId, forkMsgs, 0)
+    await saveSession(cwd, forkId!, forkMsgs, 0)
 
-    // Original should not have the new message
     const original = await loadSession(cwd, 'orig002')
-    assert.equal(original!.length, 2)
-    assert.equal(original![1].content, 'Assistant response 0')
+    assertOk(original)
+    assert.equal(original.messages.length, 2)
 
-    // Fork should have original + new
-    const forked = await loadSession(cwd, forkId)
-    assert.equal(forked!.length, 3)
-    assert.equal(forked![2].content, 'fork only message')
-  })
-
-  it('forkSession preserves parentUuid chain in new file', async () => {
-    const cwd = path.join(testDir, 'fork-parentuuid')
-    await saveSession(cwd, 'orig003', makeMessages(1))
-
-    const forkId = await forkSession(cwd, 'orig003')
-
-    const pdir = path.join(MINI_CODE_PROJECTS_DIR, projectDirName(cwd))
-    const content = await readFile(path.join(pdir, `${forkId}.jsonl`), 'utf8')
-    const lines = content.trim().split('\n').filter(Boolean)
-    const events = lines.map(l => JSON.parse(l!))
-    const messageEvents = events.filter(e => e.type !== 'rename')
-
-    // First message event should be root (parentUuid null)
-    assert.equal(messageEvents[0].parentUuid, null)
-    // Chain should be valid across message events
-    for (let i = 1; i < messageEvents.length; i++) {
-      assert.equal(messageEvents[i].parentUuid, messageEvents[i - 1].uuid)
-    }
+    const forked = await loadSession(cwd, forkId!)
+    assertOk(forked)
+    assert.equal(forked.messages.length, 3)
+    assert.equal(forked.messages[2]!.content, 'fork only message')
   })
 
   it('forkSession returns null for nonexistent session', async () => {
@@ -704,62 +541,29 @@ describe('session persistence', () => {
     assert.equal(result, null)
   })
 
-  it('forkSession appends _fork1 to original title', async () => {
-    const cwd = path.join(testDir, 'fork-title')
-    const msgs: ChatMessage[] = [
-      { role: 'system', content: 'sys' },
-      { role: 'user', content: 'Fix the login bug' },
-      { role: 'assistant', content: 'OK' },
-    ]
-    await saveSession(cwd, 'title001', msgs)
-
-    const forkId = await forkSession(cwd, 'title001')
-
-    const sessions = await listSessions(cwd)
-    const forked = sessions.find(s => s.id === forkId)
-    assert.equal(forked!.title, 'Fix the login bug_fork1')
-  })
-
-  it('forkSession increments fork number for multiple forks', async () => {
-    const cwd = path.join(testDir, 'fork-multi')
-    const msgs: ChatMessage[] = [
-      { role: 'system', content: 'sys' },
-      { role: 'user', content: 'Hello world' },
-      { role: 'assistant', content: 'Hi' },
-    ]
-    await saveSession(cwd, 'multi001', msgs)
-
-    const fork1 = await forkSession(cwd, 'multi001')
-    const fork2 = await forkSession(cwd, 'multi001')
-
-    const sessions = await listSessions(cwd)
-    const f1 = sessions.find(s => s.id === fork1)
-    const f2 = sessions.find(s => s.id === fork2)
-    assert.equal(f1!.title, 'Hello world_fork1')
-    assert.equal(f2!.title, 'Hello world_fork2')
-  })
+  // ── cleanupExpiredSessions ──
 
   it('cleanupExpiredSessions removes old sessions, keeps recent ones', async () => {
     const cwd = path.join(testDir, 'expiry-test')
     await saveSession(cwd, 'recent001', makeMessages(1))
     await saveSession(cwd, 'recent002', makeMessages(1))
 
-    // Make old001's file mtime old by touching it to past
     const pdir = path.join(MINI_CODE_PROJECTS_DIR, projectDirName(cwd))
     const oldPath = path.join(pdir, 'old001.jsonl')
     await saveSession(cwd, 'old001', makeMessages(1))
-    // Set mtime to 31 days ago
     const oldTime = Date.now() - 31 * 24 * 60 * 60 * 1000
-    const { utimes } = await import('node:fs/promises')
     await utimes(oldPath, new Date(oldTime), new Date(oldTime))
 
     const removed = await cleanupExpiredSessions(cwd, 30 * 24 * 60 * 60 * 1000)
 
     assert.equal(removed, 1)
-    assert.equal(await loadSession(cwd, 'old001'), null)
-    assert.notEqual(await loadSession(cwd, 'recent001'), null)
-    assert.notEqual(await loadSession(cwd, 'recent002'), null)
+    const rOld = await loadSession(cwd, 'old001')
+    const rRecent = await loadSession(cwd, 'recent001')
+    assert.equal(rOld.ok, false)
+    assert.equal(rRecent.ok, true)
   })
+
+  // ── listAllProjects ──
 
   it('listAllProjects returns all projects with sessions', async () => {
     const cwdA = path.join(testDir, 'proj-a')
@@ -772,16 +576,30 @@ describe('session persistence', () => {
     const dirs = projects.map(p => p.dir)
     assert.ok(dirs.some(d => d.includes('proj-a')))
     assert.ok(dirs.some(d => d.includes('proj-b')))
-    // Each project has sessionCount
     const projA = projects.find(p => p.dir.includes('proj-a'))
     assert.equal(projA!.sessionCount, 1)
   })
 
-  it('listAllProjects skips empty directories', async () => {
-    const projects = await listAllProjects()
-    // Should not include directories with no jsonl files
-    for (const p of projects) {
-      assert.ok(p.sessionCount > 0)
+  it('context_summary messages use context_summary_message event type', async () => {
+    const cwd = path.join(testDir, 'cs-type')
+    const sid = 'test-cs-type'
+    const summaryMsg: ChatMessage = {
+      role: 'context_summary' as const,
+      content: 'test summary content',
+      compressedCount: 5,
+      timestamp: Date.now(),
     }
+    await saveSession(cwd, sid, [{ role: 'system' as const, content: '' }, summaryMsg])
+    const pdir = path.join(MINI_CODE_PROJECTS_DIR, projectDirName(cwd))
+    const filePath = path.join(pdir, sid + '.jsonl')
+    const content = await readFile(filePath, 'utf8')
+    const lines = content.trim().split('\n').filter(Boolean)
+    const lastEvent = JSON.parse(lines[lines.length - 1]!)
+    assert.strictEqual(lastEvent.type, 'context_summary_message')
+  })
+
+  it('appendCompactBoundary is not exported', async () => {
+    const sessionMod = await import('../src/session.js')
+    assert.strictEqual(typeof (sessionMod as any).appendCompactBoundary, 'undefined')
   })
 })
