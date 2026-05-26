@@ -156,7 +156,18 @@ export async function runAgentTurn(args: {
         dumpCompiledRuntime(args.modelName ?? 'unknown', runtime).catch(() => {}),
       )
     }
-    let modelMessages = runtime.messages
+    // Inject compiled system info as a structured system message.
+    // The Anthropic adapter parses this to build system blocks with cache breakpoints.
+    let modelMessages: ChatMessage[] = [
+      {
+        role: 'system',
+        content: JSON.stringify({
+          l1: runtime.l1StaticLedger,
+          l2: runtime.l2DynamicEnvironment,
+        }),
+      } as ChatMessage,
+      ...runtime.messages,
+    ]
     let latestStats: import('./utils/token-estimator.js').ContextStats | null = null
 
     if (modelName) {
@@ -183,7 +194,16 @@ export async function runAgentTurn(args: {
                 compactedThisTurn = true
                 await args.onCompacted?.(pipelineResult)
                 runtime = compileCurrent()
-                modelMessages = runtime.messages
+                modelMessages = [
+                  {
+                    role: 'system',
+                    content: JSON.stringify({
+                      l1: runtime.l1StaticLedger,
+                      l2: runtime.l2DynamicEnvironment,
+                    }),
+                  } as ChatMessage,
+                  ...runtime.messages,
+                ]
                 latestStats = computeContextStatsFromRuntime(runtime, modelName, sessionMessages)
                 args.onContextStats?.(latestStats)
               }
@@ -208,19 +228,7 @@ export async function runAgentTurn(args: {
       // (triggered via /compact command which calls runAutoCompactPipeline directly)
     }
 
-    const hasNonEmptySystemMessage = modelMessages.some(message => {
-      if (message.role !== 'system') {
-        return false
-      }
-      return message.content.trim().length > 0
-    })
-    const modelInputMessages = hasNonEmptySystemMessage
-      ? modelMessages
-      : runtime.system.trim().length > 0
-        ? [{ role: 'system' as const, content: runtime.system }, ...modelMessages]
-        : modelMessages
-
-    const next = await args.model.next(modelInputMessages)
+    const next = await args.model.next(modelMessages)
 
     if (next.type === 'assistant') {
       const isEmpty = isEmptyAssistantResponse(next.content)

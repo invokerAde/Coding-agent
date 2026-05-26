@@ -25,6 +25,11 @@ type AnthropicMessage = {
   content: AnthropicContentBlock[]
 }
 
+type SystemBlock = {
+  text: string
+  cache_control?: { type: 'ephemeral' }
+}
+
 type AnthropicUsage = {
   input_tokens?: number
   output_tokens?: number
@@ -253,21 +258,58 @@ function stableJson(value: unknown): string {
 }
 
 function toAnthropicMessages(messages: ChatMessage[]): {
-  system: string
+  system: SystemBlock[]
   messages: AnthropicMessage[]
 } {
-  const system = messages
-    .filter(message => message.role === 'system')
-    .map(message => message.content)
-    .join('\n\n')
+  // ── Extract structured system info ──
+  let l1 = ''
+  let l2 = ''
+  for (const m of messages) {
+    if (m.role === 'system') {
+      try {
+        const parsed = JSON.parse(m.content) as { l1?: string; l2?: string }
+        if (parsed.l1) l1 = parsed.l1
+        if (parsed.l2) l2 = parsed.l2
+      } catch {
+        // Plain text system — treat entire content as L1 (backwards compat)
+        l1 = m.content
+      }
+      break
+    }
+  }
 
+  // ── Build system block array ──
+  const system: SystemBlock[] = []
+  if (l1) {
+    system.push({
+      text: l1,
+      cache_control: { type: 'ephemeral' }, // BP2: L1 Static Ledger
+    })
+  }
+  if (l2) {
+    system.push({
+      text: l2,
+      // L2: no explicit cache_control — it changes more often
+    })
+  }
+
+  // ── Convert messages ──
   const converted: AnthropicMessage[] = []
 
   for (const message of messages) {
-    if (message.role === 'system') continue
+    if (message.role === 'system') continue // handled above
 
     if (message.role === 'user') {
-      pushAnthropicMessage(converted, 'user', toTextBlock(message.content))
+      const block: AnthropicContentBlock = { type: 'text', text: message.content }
+      // BP3: L3 Ephemeral Knowledge meta block gets cache_control
+      if (message.isMeta && message.metaKind === 'ephemeral_knowledge') {
+        pushAnthropicMessage(converted, 'user', {
+          ...block,
+          cache_control: { type: 'ephemeral' as const },
+        })
+        continue
+      }
+      pushAnthropicMessage(converted, 'user', block)
       continue
     }
 
@@ -311,7 +353,7 @@ function toAnthropicMessages(messages: ChatMessage[]): {
       continue
     }
 
-    if (message.role === 'dehydrated_placeholder') {
+    if (message.role === 'dehydrated_placeholder' || message.role === 'media_placeholder') {
       pushAnthropicMessage(converted, 'user', toTextBlock(
         `[${message.originalType} placeholder: ${message.placeholderFor}]\n${message.content}`,
       ))
@@ -341,6 +383,20 @@ export class AnthropicModelAdapter implements ModelAdapter {
   async next(messages: ChatMessage[]) {
     const runtime = await this.getRuntimeConfig()
     const payload = toAnthropicMessages(messages)
+
+    // Auto-cache: mark the last assistant text block so that growing conversation
+    // history benefits from Anthropic's automatic cache prefix matching.
+    for (let i = payload.messages.length - 1; i >= 0; i--) {
+      const msg = payload.messages[i]!
+      if (msg.role === 'assistant') {
+        const lastBlock = msg.content[msg.content.length - 1]
+        if (lastBlock && !('cache_control' in lastBlock)) {
+          (lastBlock as Record<string, unknown>).cache_control = { type: 'ephemeral' }
+        }
+        break
+      }
+    }
+
     const url = `${runtime.baseUrl.replace(/\/$/, '')}/v1/messages`
     const maxOutputTokens = resolveMaxOutputTokens(
       runtime.model,
@@ -358,17 +414,24 @@ export class AnthropicModelAdapter implements ModelAdapter {
       headers['x-api-key'] = runtime.apiKey
     }
 
+    const toolDefs = this.tools.list().map(tool =>
+      JSON.parse(stableJson({
+        name: tool.name,
+        description: tool.description,
+        input_schema: tool.inputSchema,
+      }))
+    )
+    // BP1: Last tool definition gets cache_control
+    if (toolDefs.length > 0) {
+      const lastTool = toolDefs[toolDefs.length - 1] as Record<string, unknown>
+      lastTool.cache_control = { type: 'ephemeral' }
+    }
+
     const requestBody = {
       model: runtime.model,
       system: payload.system,
       messages: payload.messages,
-      tools: this.tools.list().map(tool =>
-        JSON.parse(stableJson({
-          name: tool.name,
-          description: tool.description,
-          input_schema: tool.inputSchema,
-        }))
-      ),
+      tools: toolDefs,
       max_tokens: maxOutputTokens,
     }
 
