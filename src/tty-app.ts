@@ -1098,6 +1098,13 @@ async function handleInput(
           args.sessionId,
           result,
         )
+        if (result.breakerJustOpened) {
+          args.circuitBreaker.acknowledgeEdge()
+          pushTranscriptEntry(state, {
+            kind: 'assistant',
+            body: 'Context compaction circuit breaker opened after repeated failures. Auto-compaction is now disabled. Use /compact to retry manually.',
+          })
+        }
         args.alreadySavedCount = result.messages.length - 1
         state.transcriptScrollOffset = 0
         setTimeout(() => {

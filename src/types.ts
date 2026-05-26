@@ -201,5 +201,6 @@ export type AutoCompactPipelineResult = {
   dehydrationStats: DehydrationStats
   ptlRecoveryAttempts: number
   circuitBreakerState: CircuitBreakerState
+  breakerJustOpened: boolean
 }
 

@@ -231,6 +231,22 @@ export async function appendCompactionEvents(
   }
   parentUuid = compactedEvent.uuid
 
+  const allLines: string[] = [JSON.stringify(compactedEvent)]
+
+  // If breaker just opened, write compact_circuit_breaker_opened
+  if (result.breakerJustOpened) {
+    const breakerEvent: SessionEvent = {
+      type: 'compact_circuit_breaker_opened',
+      uuid: randomUUID(),
+      timestamp: now,
+      sessionId,
+      cwd,
+      parentUuid,
+    }
+    parentUuid = breakerEvent.uuid
+    allLines.push(JSON.stringify(breakerEvent))
+  }
+
   // 2. state_reinjected event
   const reinjectedEvent: SessionEvent = {
     type: 'state_reinjected',
@@ -242,25 +258,25 @@ export async function appendCompactionEvents(
     message: result.stateReinjection,
   }
   parentUuid = reinjectedEvent.uuid
+  allLines.push(JSON.stringify(reinjectedEvent))
 
   // 3. context_summary message event (real message, not fake user)
   const summaryLine = wrapEvent(result.summary, sessionId, cwd, parentUuid)
   const summaryParsed = JSON.parse(summaryLine) as SessionEvent
   parentUuid = summaryParsed.uuid
+  allLines.push(summaryLine)
 
   // 4. Retained L4 tail messages
-  const tailLines: string[] = []
   // result.messages = [summary, reinjection, ...retainedL4Tail]
   const retainedTail = result.messages.slice(2)
   for (const msg of retainedTail) {
     const line = wrapEvent(msg, sessionId, cwd, parentUuid)
     const parsed = JSON.parse(line) as SessionEvent
     parentUuid = parsed.uuid
-    tailLines.push(line)
+    allLines.push(line)
   }
 
   // 5. Dehydration stats as tool_result_cleared events
-  const dehydrationLines: string[] = []
   for (let i = 0; i < result.dehydrationStats.toolResultsCleared; i++) {
     const event: SessionEvent = {
       type: 'tool_result_cleared',
@@ -271,7 +287,7 @@ export async function appendCompactionEvents(
       parentUuid,
     }
     parentUuid = event.uuid
-    dehydrationLines.push(JSON.stringify(event))
+    allLines.push(JSON.stringify(event))
   }
   for (let i = 0; i < result.dehydrationStats.mediaPlaceholdersCreated; i++) {
     const event: SessionEvent = {
@@ -283,16 +299,8 @@ export async function appendCompactionEvents(
       parentUuid,
     }
     parentUuid = event.uuid
-    dehydrationLines.push(JSON.stringify(event))
+    allLines.push(JSON.stringify(event))
   }
-
-  const allLines = [
-    JSON.stringify(compactedEvent),
-    JSON.stringify(reinjectedEvent),
-    summaryLine,
-    ...tailLines,
-    ...dehydrationLines,
-  ]
 
   await appendFile(filePath, allLines.join('\n') + '\n', 'utf8')
 }
