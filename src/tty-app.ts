@@ -15,8 +15,8 @@ import {
   PermissionPromptResult,
   PermissionRequest,
 } from './permissions.js'
-import { buildSystemPrompt } from './prompt.js'
-import { discoverInstructionFiles } from './memory.js'
+import { compileContextRuntime, type CompilerDeps } from './context-compiler.js'
+import { discoverInstructionFiles, loadEphemeralKnowledge, type EphemeralKnowledgeBlock } from './memory.js'
 import {
   saveSession,
   loadSession,
@@ -80,7 +80,7 @@ type TtyAppArgs = {
   runtime: RuntimeConfig | null
   tools: ToolRegistry
   model: ModelAdapter
-  messages: ChatMessage[]
+  sessionMessages: ChatMessage[]
   cwd: string
   permissions: PermissionManager
   contentReplacementState?: ContentReplacementState
@@ -161,7 +161,7 @@ function getSessionStats(args: TtyAppArgs, state: ScreenState) {
   const mcpStatus = summarizeMcpServers(args.tools.getMcpServers())
   return {
     transcriptCount: state.transcript.length,
-    messageCount: args.messages.length,
+    messageCount: args.sessionMessages.length,
     skillCount: args.tools.getSkills().length,
     mcpTotalCount: mcpStatus.total,
     mcpConnectedCount: mcpStatus.connected,
@@ -656,20 +656,30 @@ function renderScreen(args: TtyAppArgs, state: ScreenState): void {
   )
 }
 
+let ephemeralKnowledgeCache: EphemeralKnowledgeBlock[] | null = null
+
 async function refreshSystemPrompt(args: TtyAppArgs): Promise<void> {
-  args.messages[0] = {
-    role: 'system',
-    content: await buildSystemPrompt(args.cwd, args.permissions.getSummary(), {
-      skills: args.tools.getSkills(),
-      mcpServers: args.tools.getMcpServers(),
-    }),
+  ephemeralKnowledgeCache = await loadEphemeralKnowledge(args.cwd)
+}
+
+function buildCompilerDeps(args: TtyAppArgs): CompilerDeps {
+  return {
+    cwd: args.cwd,
+    permissionSummary: args.permissions.getSummary(),
+    skills: args.tools.getSkills(),
+    mcpServers: args.tools.getMcpServers(),
+    model: args.runtime?.model,
+    ephemeralKnowledge: ephemeralKnowledgeCache ?? [],
   }
 }
 
+async function refreshCompilerDeps(args: TtyAppArgs): Promise<CompilerDeps> {
+  ephemeralKnowledgeCache = await loadEphemeralKnowledge(args.cwd)
+  return buildCompilerDeps(args)
+}
+
 function retainedMessagesAfterCompact(result: CompressionResult): ChatMessage[] {
-  return result.messages.filter(message => (
-    message.role !== 'system' && message !== result.summary
-  ))
+  return result.messages.filter(message => message !== result.summary)
 }
 
 async function persistContextCollapseResult(
@@ -751,12 +761,9 @@ async function resumeSession(
   loaded: ChatMessage[],
 ): Promise<void> {
   args.sessionId = sessionId
-  const systemContent =
-    args.messages[0]?.role === 'system' ? args.messages[0].content : ''
   await refreshSystemPrompt(args)
-  args.messages.length = 0
-  args.messages.push({ role: 'system', content: systemContent })
-  args.messages.push(...loaded)
+  args.sessionMessages.length = 0
+  args.sessionMessages.push(...loaded)
   state.transcript = []
   const persistedTranscript = await loadTranscript(args.cwd, sessionId)
   if (persistedTranscript && persistedTranscript.length > 0) {
@@ -833,8 +840,12 @@ async function handleInput(
     state.compressionStatus = 'collapsing...'
     rerender()
     try {
+      const deps = await refreshCompilerDeps(args)
+      const compileResult = compileContextRuntime(args.sessionMessages, deps)
+      const modelMessages = compileResult.messages
+
       const result = await applyContextCollapseIfNeeded(
-        args.messages,
+        modelMessages,
         model,
         args.model,
         args.contextCollapseState ?? createContextCollapseState(),
@@ -850,6 +861,9 @@ async function handleInput(
         const savedTokens = await persistContextCollapseResult(args, result)
         const spanCount = result.spans.length
         state.compressionStatus = `collapse saved ~${Math.round(savedTokens)} tokens`
+        const l3Count = compileResult.messages.length - args.sessionMessages.length
+        args.sessionMessages.length = 0
+        args.sessionMessages.push(...result.messages.slice(l3Count))
         pushTranscriptEntry(state, {
           kind: 'assistant',
           body: `Context collapse projected ${spanCount} span${spanCount === 1 ? '' : 's'} into model-visible summaries. Original transcript is preserved.`,
@@ -885,9 +899,12 @@ async function handleInput(
   // /snip: deterministic middle-context removal without calling the model
   if (input === '/snip') {
     const model = args.runtime?.model ?? ''
-    const stats = computeContextStats(args.messages, model)
+    const deps = await refreshCompilerDeps(args)
+    const compileResult = compileContextRuntime(args.sessionMessages, deps)
+    const modelMessages = compileResult.messages
+    const stats = computeContextStats(modelMessages, model)
     const result = await snipCompactConversation({
-      messages: args.messages,
+      messages: modelMessages,
       contextStats: stats,
       modelContextWindow: stats.effectiveInput,
     })
@@ -901,11 +918,12 @@ async function handleInput(
     }
 
     await appendSnipBoundary(args.cwd, args.sessionId, result.boundaryMessage)
-    args.messages.length = 0
-    args.messages.push(...result.messages)
+    const l3Count = compileResult.messages.length - args.sessionMessages.length
+    args.sessionMessages.length = 0
+    args.sessionMessages.push(...result.messages.slice(l3Count))
     args.alreadySavedCount = 0
     args.contextCollapseState = createContextCollapseState()
-    state.contextStats = computeContextStats(args.messages, model)
+    state.contextStats = computeContextStats(args.sessionMessages, model)
     state.compressionStatus = `snip saved ~${Math.round(result.tokensFreed)} tokens`
     state.transcriptScrollOffset = 0
     pushTranscriptEntry(state, {
@@ -921,7 +939,7 @@ async function handleInput(
 
   // /compact: manual context compression
   if (input === '/compact') {
-    if (args.messages.length <= 2) {
+    if (args.sessionMessages.length <= 2) {
       pushTranscriptEntry(state, {
         kind: 'assistant',
         body: 'Not enough conversation to compress.',
@@ -941,7 +959,11 @@ async function handleInput(
     state.compressionStatus = 'compressing...'
     rerender()
     try {
-      const result = await manualCompact(args.messages, args.model)
+      const deps = await refreshCompilerDeps(args)
+      const compileResult = compileContextRuntime(args.sessionMessages, deps)
+      const modelMessages = compileResult.messages
+
+      const result = await manualCompact(modelMessages, args.model)
       if (result) {
         const summaryText = typeof result.summary.content === 'string' ? result.summary.content : ''
         await appendCompactBoundary(
@@ -953,14 +975,15 @@ async function handleInput(
           result.tokensAfter,
           retainedMessagesAfterCompact(result),
         )
-        args.messages.length = 0
-        args.messages.push(...result.messages)
-        args.alreadySavedCount = args.messages.length - 1
+        const l3Count = compileResult.messages.length - args.sessionMessages.length
+        args.sessionMessages.length = 0
+        args.sessionMessages.push(...result.messages.slice(l3Count))
+        args.alreadySavedCount = args.sessionMessages.length - 1
         args.contextCollapseState = createContextCollapseState()
         const savedPct = Math.round((1 - result.tokensAfter / result.tokensBefore) * 100)
         const savedTokens = result.tokensBefore - result.tokensAfter
         state.compressionStatus = `ctx -${savedPct}% (saved ${savedTokens >= 1000 ? `${Math.round(savedTokens / 1000)}K` : savedTokens} tokens)`
-        state.contextStats = computeContextStats(args.messages, model)
+        state.contextStats = computeContextStats(args.sessionMessages, model)
         pushTranscriptEntry(state, {
           kind: 'assistant',
           body: `Context compressed: ${result.removedCount} messages summarized. ${savedPct}% reduction (${savedTokens >= 1000 ? `${Math.round(savedTokens / 1000)}K` : savedTokens} tokens saved).`,
@@ -1072,7 +1095,7 @@ async function handleInput(
     args.alreadySavedCount = 0
     args.contextCollapseState = createContextCollapseState()
     state.transcript = []
-    args.messages.length = 0
+    args.sessionMessages.length = 0
     await refreshSystemPrompt(args)
     state.transcriptScrollOffset = 0
     pushTranscriptEntry(state, {
@@ -1092,7 +1115,7 @@ async function handleInput(
       return false
     }
     args.sessionId = newId
-    args.alreadySavedCount = args.messages.length - 1
+    args.alreadySavedCount = args.sessionMessages.length - 1
     args.contextCollapseState = createContextCollapseState()
     state.transcriptScrollOffset = 0
     pushTranscriptEntry(state, {
@@ -1156,8 +1179,7 @@ async function handleInput(
     return false
   }
 
-  await refreshSystemPrompt(args)
-  args.messages.push({ role: 'user', content: input })
+  args.sessionMessages.push({ role: 'user', content: input })
   pushTranscriptEntry(state, {
     kind: 'user',
     body: input,
@@ -1173,10 +1195,12 @@ async function handleInput(
 
   args.permissions.beginTurn()
   try {
-    const nextMessages = await runAgentTurn({
+    const deps = await refreshCompilerDeps(args)
+    const nextResult = await runAgentTurn({
       model: args.model,
       tools: args.tools,
-      messages: args.messages,
+      sessionMessages: args.sessionMessages,
+      compilerDeps: deps,
       cwd: args.cwd,
       permissions: args.permissions,
       modelName: args.runtime?.model ?? '',
@@ -1378,13 +1402,13 @@ async function handleInput(
         rerender()
       },
     })
-    args.messages.length = 0
-    args.messages.push(...nextMessages)
-    await saveSession(args.cwd, args.sessionId, args.messages, args.alreadySavedCount)
-    args.alreadySavedCount = args.messages.length - 1
+    args.sessionMessages.length = 0
+    args.sessionMessages.push(...nextResult.sessionMessages)
+    await saveSession(args.cwd, args.sessionId, args.sessionMessages, args.alreadySavedCount)
+    args.alreadySavedCount = args.sessionMessages.length - 1
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
-    args.messages.push({
+    args.sessionMessages.push({
       role: 'assistant',
       content: `请求失败: ${message}`,
     })
@@ -1469,12 +1493,7 @@ export async function runTtyApp(args: TtyAppArgs): Promise<void> {
     ),
   }
   await permissionArgs.permissions.whenReady()
-  if (
-    permissionArgs.messages.length === 0 ||
-    permissionArgs.messages[0]?.role !== 'system'
-  ) {
-    await refreshSystemPrompt(permissionArgs)
-  }
+  await refreshSystemPrompt(permissionArgs)
 
   // Show loaded instruction files at startup
   const memoryFiles = await discoverInstructionFiles(args.cwd)
