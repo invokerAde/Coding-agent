@@ -1,4 +1,4 @@
-import type { ChatMessage, ProviderUsage } from '../types.js'
+import type { ChatMessage, ContextSection, ProviderUsage } from '../types.js'
 import { getModelContextWindow } from './model-context.js'
 
 export type TokenAccountingSource =
@@ -20,6 +20,13 @@ export type TokenAccountingResult = {
   reason?: string
 }
 
+export type SectionStats = {
+  name: string
+  layer: 1 | 2 | 3 | 4
+  tokensEstimate: number
+  contentSummary: string
+}
+
 export type ContextStats = {
   estimatedTokens: number
   totalTokens: number
@@ -29,6 +36,7 @@ export type ContextStats = {
   utilization: number
   warningLevel: 'normal' | 'warning' | 'critical' | 'blocked'
   accounting: TokenAccountingResult
+  sections?: SectionStats[]
 }
 
 const CHARS_PER_TOKEN: Record<string, number> = {
@@ -177,6 +185,7 @@ export function markProviderUsageStale(
 export function computeContextStats(
   messages: ChatMessage[],
   model: string,
+  sections?: ContextSection[],
 ): ContextStats {
   const window = getModelContextWindow(model)
   const accounting = tokenCountWithEstimation(messages)
@@ -193,7 +202,7 @@ export function computeContextStats(
     warningLevel = 'normal'
   }
 
-  return {
+  const result: ContextStats = {
     estimatedTokens: accounting.estimatedTokens,
     totalTokens: accounting.totalTokens,
     providerUsageTokens: accounting.providerUsageTokens,
@@ -203,6 +212,17 @@ export function computeContextStats(
     warningLevel,
     accounting,
   }
+
+  if (sections && sections.length > 0) {
+    result.sections = sections.map(s => ({
+      name: s.name,
+      layer: s.layer,
+      tokensEstimate: s.tokensEstimate,
+      contentSummary: s.contentSummary,
+    }))
+  }
+
+  return result
 }
 
 export { CLEAR_MARKER }
