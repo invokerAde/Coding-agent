@@ -28,8 +28,10 @@ describe('parseInputChunk multiline paste', () => {
 })
 
 describe('slash commands', () => {
-  it('registers /collapse', () => {
-    assert.ok(SLASH_COMMANDS.some(command => command.usage === '/collapse'))
-    assert.ok(findMatchingSlashCommands('/coll').includes('/collapse'))
+  it('/collapse and /snip are removed from slash commands', () => {
+    assert.ok(!SLASH_COMMANDS.some(command => command.usage === '/collapse'))
+    assert.ok(!SLASH_COMMANDS.some(command => command.usage === '/snip'))
+    assert.ok(!findMatchingSlashCommands('/coll').includes('/collapse'))
+    assert.ok(!findMatchingSlashCommands('/sn').includes('/snip'))
   })
 })
