@@ -7,6 +7,10 @@ import {
   computeContextStats,
   tokenCountWithEstimation,
 } from '../src/utils/token-estimator.js'
+import {
+  computeContextBudgetResult,
+  type ContextBudgetInput,
+} from '../src/utils/context-budget.js'
 import { compileContextRuntime, toContextBudgetInput } from '../src/context-compiler.js'
 
 function makeRuntime(messages: ChatMessage[]): CompiledContextRuntime {
@@ -260,5 +264,32 @@ describe('toContextBudgetInput', () => {
     assert.notStrictEqual(input.l1SystemString, input.l2DynamicString, 'L1 and L2 should differ')
     // L1 + '\n\n' + L2 matches runtime.system
     assert.strictEqual(runtime.system, runtime.l1StaticLedger + '\n\n' + runtime.l2DynamicEnvironment)
+  })
+})
+
+describe('computeContextBudgetResult sections', () => {
+  it('always outputs 4 layers in provider-usage path', () => {
+    const msgs: ChatMessage[] = [
+      { role: 'user', content: 'hello' },
+      {
+        role: 'assistant',
+        content: 'hi',
+        providerUsage: { inputTokens: 100, outputTokens: 25, totalTokens: 125, source: 'test' as const },
+      },
+      { role: 'user', content: 'follow-up' },
+    ]
+    const input: ContextBudgetInput = {
+      l1SystemString: 'L1 static',
+      l2DynamicString: 'L2 dynamic',
+      l3Messages: [],
+      l4SessionMessages: msgs,
+    }
+    const result = computeContextBudgetResult(input, 'deepseek-v4-pro')
+    assert.equal(result.sections?.length, 4, 'always 4 sections')
+    assert.equal(result.sections![0]!.name, 'L1 Static Ledger')
+    assert.equal(result.sections![1]!.name, 'L2 Dynamic Environment')
+    assert.equal(result.sections![2]!.name, 'L3 Ephemeral Knowledge')
+    assert.equal(result.sections![3]!.name, 'L4 Conversational Array')
+    assert.ok(result.sections![3]!.tokensEstimate > 0, 'L4 should have non-zero estimate')
   })
 })

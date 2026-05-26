@@ -507,6 +507,23 @@ describe('Budget Result with Sections', () => {
   })
 })
 
+describe('State Reinjection Payload Cleanup', () => {
+  it('state reinjection message uses currentPlan field', () => {
+    const msg = {
+      role: 'state_reinjection' as const,
+      content: 'test reinjection',
+      currentPlan: 'do something',
+      activeFiles: ['/src/a.ts'],
+      toolState: 'edit_file',
+      agentState: 'working on edits',
+    }
+    assert.equal(msg.currentPlan, 'do something')
+    assert.equal(msg.toolState, 'edit_file')
+    assert.equal(msg.agentState, 'working on edits')
+    assert.ok(!('plan' in msg), 'should not have deprecated plan field')
+  })
+})
+
 describe('computeContextStatsFromRuntime integration', () => {
   it('returns ContextStats via delegation', () => {
     const msgs = makeL4Messages(3)

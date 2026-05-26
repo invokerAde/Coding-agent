@@ -14,6 +14,7 @@ import {
   forkSession,
   cleanupExpiredSessions,
   listAllProjects,
+  recoverCircuitBreakerState,
   type LoadSessionResult,
   type SessionMeta,
 } from '../src/session.js'
@@ -601,5 +602,36 @@ describe('session persistence', () => {
   it('appendCompactBoundary is not exported', async () => {
     const sessionMod = await import('../src/session.js')
     assert.strictEqual(typeof (sessionMod as any).appendCompactBoundary, 'undefined')
+  })
+})
+
+describe('breaker recovery', () => {
+  it('breaker_reset event clears opened state', () => {
+    const events = [
+      { type: 'user', uuid: '1', timestamp: '2026-01-01T00:00:00Z', sessionId: 's1', cwd: '/t', parentUuid: null },
+      { type: 'compact_circuit_breaker_opened', uuid: '2', timestamp: '2026-01-01T00:01:00Z', sessionId: 's1', cwd: '/t', parentUuid: '1' },
+      { type: 'breaker_reset', uuid: '3', timestamp: '2026-01-01T00:02:00Z', sessionId: 's1', cwd: '/t', parentUuid: '2' },
+    ]
+    const state = recoverCircuitBreakerState(events as any)
+    assert.strictEqual(state, undefined, 'breaker_reset after opened should return undefined (breaker closed)')
+  })
+
+  it('breaker opened without reset returns opened state', () => {
+    const events = [
+      { type: 'user', uuid: '1', timestamp: '2026-01-01T00:00:00Z', sessionId: 's1', cwd: '/t', parentUuid: null },
+      { type: 'compact_circuit_breaker_opened', uuid: '2', timestamp: '2026-01-01T00:01:00Z', sessionId: 's1', cwd: '/t', parentUuid: '1' },
+    ]
+    const state = recoverCircuitBreakerState(events as any)
+    assert.ok(state?.opened, 'should be opened when last event is opened')
+  })
+
+  it('opened → reset → opened again returns opened', () => {
+    const events = [
+      { type: 'compact_circuit_breaker_opened', uuid: '1', timestamp: '2026-01-01T00:00:00Z', sessionId: 's1', cwd: '/t', parentUuid: null },
+      { type: 'breaker_reset', uuid: '2', timestamp: '2026-01-01T00:01:00Z', sessionId: 's1', cwd: '/t', parentUuid: '1' },
+      { type: 'compact_circuit_breaker_opened', uuid: '3', timestamp: '2026-01-01T00:02:00Z', sessionId: 's1', cwd: '/t', parentUuid: '2' },
+    ]
+    const state = recoverCircuitBreakerState(events as any)
+    assert.ok(state?.opened, 'should be opened when last boundary is opened (after intervening reset)')
   })
 })
