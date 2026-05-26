@@ -15,6 +15,12 @@ export type MemoryFileInfo = ContextFile & {
   preview: string
 }
 
+export type EphemeralKnowledgeBlock = {
+  content: string
+  source: string
+  charCount: number
+}
+
 const MAX_PER_FILE_CHARS = 8_000
 const MAX_TOTAL_CHARS = 20_000
 
@@ -231,23 +237,38 @@ function renderScope(filePath: string): string {
   return `${base} (scope: ${dir})`
 }
 
-export async function loadMemory(cwd: string, homeDir?: string, scanRoot?: string): Promise<string> {
+export async function loadEphemeralKnowledge(
+  cwd: string,
+  homeDir?: string,
+  scanRoot?: string,
+): Promise<EphemeralKnowledgeBlock[]> {
   const files = await discoverInstructionFiles(cwd, homeDir, scanRoot)
-  if (files.length === 0) return ''
+  if (files.length === 0) return []
 
-  const sections: string[] = ['# Instructions']
+  const blocks: EphemeralKnowledgeBlock[] = []
   let remaining = MAX_TOTAL_CHARS
 
   for (const file of files) {
-    if (remaining <= 0) {
-      sections.push('_Additional instruction content omitted after reaching the prompt budget._')
-      break
-    }
-
+    if (remaining <= 0) break
     const truncated = truncateTo(file.content, Math.min(MAX_PER_FILE_CHARS, remaining))
-    sections.push(`## ${renderScope(file.path)}\n\n${truncated}`)
+    blocks.push({
+      content: truncated,
+      source: path.basename(file.path),
+      charCount: truncated.length,
+    })
     remaining -= truncated.length
   }
 
+  return blocks
+}
+
+export async function loadMemory(cwd: string, homeDir?: string, scanRoot?: string): Promise<string> {
+  const blocks = await loadEphemeralKnowledge(cwd, homeDir, scanRoot)
+  if (blocks.length === 0) return ''
+
+  const sections: string[] = ['# Instructions']
+  for (const block of blocks) {
+    sections.push(`## ${block.source}\n\n${block.content}`)
+  }
   return sections.join('\n\n')
 }
