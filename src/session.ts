@@ -10,25 +10,19 @@ import {
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { MINI_CODE_PROJECTS_DIR } from './config.js'
-import type { ChatMessage } from './types.js'
-import {
-  createContextCollapseState,
-  type CollapseSpan,
-  type ContextCollapseState,
-} from './compact/context-collapse.js'
+import type { ChatMessage, CircuitBreakerState } from './types.js'
+import type { AutoCompactPipelineResult } from './compact/auto-compact-pipeline.js'
 
 const MAX_TITLE_LENGTH = 60
 
-type EventType = 'system' | 'user' | 'assistant' | 'thinking' | 'progress' | 'tool_call' | 'tool_result' | 'summary' | 'compact_boundary' | 'snip_boundary' | 'context_collapse' | 'rename'
+// Legacy event types that signal an old-format session
+const LEGACY_EVENT_TYPES = new Set([
+  'compact_boundary',
+  'snip',
+  'collapse',
+])
 
-export type SnipBoundaryMetadata = {
-  type: 'snip_boundary'
-  removedMessageIds: string[]
-  removedCount: number
-  tokensFreed: number
-  timestamp: string
-  createdAt: string
-}
+type EventType = 'system' | 'user' | 'assistant' | 'thinking' | 'progress' | 'tool_call' | 'tool_result' | 'context_compacted' | 'context_summary_message' | 'state_reinjected' | 'tool_result_cleared' | 'dehydrated_placeholder' | 'compact_circuit_breaker_opened' | 'rename'
 
 type SessionEvent = {
   type: EventType
@@ -41,8 +35,6 @@ type SessionEvent = {
   logicalParentUuid?: string | null
   subtype?: string
   compactMetadata?: { trigger: string; preTokens: number; postTokens: number }
-  snipMetadata?: SnipBoundaryMetadata
-  contextCollapseSpan?: CollapseSpan
   title?: string
 }
 
@@ -67,8 +59,10 @@ function roleToType(role: string): EventType {
     case 'assistant_progress': return 'progress'
     case 'assistant_tool_call': return 'tool_call'
     case 'tool_result': return 'tool_result'
-    case 'context_summary': return 'summary'
-    case 'snip_boundary': return 'snip_boundary'
+    case 'context_summary': return 'context_summary_message'
+    case 'state_reinjection': return 'state_reinjected'
+    case 'dehydrated_placeholder': return 'dehydrated_placeholder'
+    case 'media_placeholder': return 'dehydrated_placeholder'
     default: return 'user'
   }
 }
@@ -89,16 +83,6 @@ function wrapEvent(message: ChatMessage, sessionId: string, cwd: string, parentU
     sessionId,
     cwd,
     parentUuid,
-  }
-  if (message.role === 'snip_boundary') {
-    event.snipMetadata = {
-      type: 'snip_boundary',
-      removedMessageIds: message.removedMessageIds,
-      removedCount: message.removedCount,
-      tokensFreed: message.tokensFreed,
-      timestamp: event.timestamp,
-      createdAt: event.timestamp,
-    }
   }
   return JSON.stringify(event)
 }
@@ -121,51 +105,6 @@ function unwrapMessage(event: SessionEvent): ChatMessage | null {
   return null
 }
 
-function reconstructSnippedEvents(events: SessionEvent[]): SessionEvent[] {
-  const snipEvents = events.filter(event => (
-    event.type === 'snip_boundary' &&
-    event.snipMetadata &&
-    event.snipMetadata.removedMessageIds.length > 0
-  ))
-
-  if (snipEvents.length === 0) {
-    return events
-  }
-
-  const removedIdToSnips = new Map<string, SessionEvent[]>()
-  for (const snip of snipEvents) {
-    for (const removedId of snip.snipMetadata!.removedMessageIds) {
-      const existing = removedIdToSnips.get(removedId) ?? []
-      existing.push(snip)
-      removedIdToSnips.set(removedId, existing)
-    }
-  }
-
-  const insertedSnips = new Set<string>()
-  const result: SessionEvent[] = []
-
-  for (const event of events) {
-    if (event.type === 'snip_boundary') {
-      continue
-    }
-
-    const snipsForRemovedEvent = removedIdToSnips.get(event.uuid) ?? []
-    if (snipsForRemovedEvent.length > 0) {
-      for (const snip of snipsForRemovedEvent) {
-        if (!insertedSnips.has(snip.uuid)) {
-          result.push(snip)
-          insertedSnips.add(snip.uuid)
-        }
-      }
-      continue
-    }
-
-    result.push(event)
-  }
-
-  return result
-}
-
 function extractTitleFromEvents(lines: string[]): string | undefined {
   let renameTitle: string | undefined
   for (const line of lines) {
@@ -185,6 +124,16 @@ function extractTitleFromEvents(lines: string[]): string | undefined {
     return text.length > MAX_TITLE_LENGTH ? text.slice(0, MAX_TITLE_LENGTH) + '...' : text
   }
   return undefined
+}
+
+function hasLegacyEvents(lines: string[]): boolean {
+  for (const line of lines) {
+    const event = parseEvent(line)
+    if (event && LEGACY_EVENT_TYPES.has(event.type)) return true
+    // Old-style 'summary' event type with subtype
+    if (event?.type === 'summary' as string) return true
+  }
+  return false
 }
 
 async function readLastEventUuid(filePath: string): Promise<string | null> {
@@ -249,10 +198,14 @@ export async function saveSession(
   await appendFile(filePath, lines.join('\n') + '\n', 'utf8')
 }
 
-export async function appendSnipBoundary(
+/**
+ * Write compaction events using the new event model.
+ * Writes context_compacted, state_reinjected, context_summary_message, and tail events to the session log.
+ */
+export async function appendCompactionEvents(
   cwd: string,
   sessionId: string,
-  boundaryMessage: Extract<ChatMessage, { role: 'snip_boundary' }>,
+  result: AutoCompactPipelineResult,
 ): Promise<void> {
   const dir = projectDir(cwd)
   const filePath = sessionFilePath(cwd, sessionId)
@@ -260,180 +213,171 @@ export async function appendSnipBoundary(
 
   const lastUuid = await readLastEventUuid(filePath)
   const now = new Date().toISOString()
-  const uuid = ensureMessageId(boundaryMessage)
+  let parentUuid = lastUuid
 
-  const event: SessionEvent = {
-    type: 'snip_boundary',
-    subtype: 'snip_boundary',
-    message: boundaryMessage,
-    uuid,
+  // 1. context_compacted event
+  const compactedEvent: SessionEvent = {
+    type: 'context_compacted',
+    uuid: randomUUID(),
     timestamp: now,
     sessionId,
     cwd,
-    parentUuid: null,
-    logicalParentUuid: lastUuid,
-    snipMetadata: {
-      type: 'snip_boundary',
-      removedMessageIds: boundaryMessage.removedMessageIds,
-      removedCount: boundaryMessage.removedCount,
-      tokensFreed: boundaryMessage.tokensFreed,
-      timestamp: now,
-      createdAt: now,
+    parentUuid,
+    compactMetadata: {
+      trigger: result.trigger,
+      preTokens: result.tokensBefore,
+      postTokens: result.tokensAfter,
     },
   }
+  parentUuid = compactedEvent.uuid
 
-  await appendFile(filePath, JSON.stringify(event) + '\n', 'utf8')
-}
-
-export async function appendContextCollapseSpan(
-  cwd: string,
-  sessionId: string,
-  span: CollapseSpan,
-): Promise<void> {
-  const dir = projectDir(cwd)
-  const filePath = sessionFilePath(cwd, sessionId)
-  await mkdir(dir, { recursive: true })
-
-  const lastUuid = await readLastEventUuid(filePath)
-  const now = new Date().toISOString()
-
-  const event: SessionEvent = {
-    type: 'context_collapse',
-    subtype: 'context_collapse',
-    uuid: span.id,
-    timestamp: now,
-    sessionId,
-    cwd,
-    parentUuid: null,
-    logicalParentUuid: lastUuid,
-    contextCollapseSpan: span,
-  }
-
-  await appendFile(filePath, JSON.stringify(event) + '\n', 'utf8')
-}
-
-export async function appendCompactBoundary(
-  cwd: string,
-  sessionId: string,
-  summaryText: string,
-  trigger: 'auto' | 'manual',
-  preTokens: number,
-  postTokens: number,
-  retainedMessages: ChatMessage[] = [],
-): Promise<void> {
-  const dir = projectDir(cwd)
-  const filePath = sessionFilePath(cwd, sessionId)
-  await mkdir(dir, { recursive: true })
-
-  const lastUuid = await readLastEventUuid(filePath)
-  const now = new Date().toISOString()
-
-  const boundary: SessionEvent = {
-    type: 'compact_boundary',
-    subtype: 'compact_boundary',
+  // 2. state_reinjected event
+  const reinjectedEvent: SessionEvent = {
+    type: 'state_reinjected',
     uuid: randomUUID(),
     timestamp: now,
     sessionId,
     cwd,
-    parentUuid: null,
-    logicalParentUuid: lastUuid,
-    compactMetadata: { trigger, preTokens, postTokens },
+    parentUuid,
+    message: result.stateReinjection,
   }
+  parentUuid = reinjectedEvent.uuid
 
-  const summary: SessionEvent = {
-    type: 'user',
-    message: { role: 'user', content: summaryText },
-    uuid: randomUUID(),
-    timestamp: now,
-    sessionId,
-    cwd,
-    parentUuid: boundary.uuid,
-  }
+  // 3. context_summary message event (real message, not fake user)
+  const summaryLine = wrapEvent(result.summary, sessionId, cwd, parentUuid)
+  const summaryParsed = JSON.parse(summaryLine) as SessionEvent
+  parentUuid = summaryParsed.uuid
 
-  const lines = [
-    JSON.stringify(boundary),
-    JSON.stringify(summary),
-  ]
-  let parentUuid = summary.uuid
-  for (const message of retainedMessages) {
-    const line = wrapEvent(message, sessionId, cwd, parentUuid)
+  // 4. Retained L4 tail messages
+  const tailLines: string[] = []
+  // result.messages = [summary, reinjection, ...retainedL4Tail]
+  const retainedTail = result.messages.slice(2)
+  for (const msg of retainedTail) {
+    const line = wrapEvent(msg, sessionId, cwd, parentUuid)
     const parsed = JSON.parse(line) as SessionEvent
     parentUuid = parsed.uuid
-    lines.push(line)
+    tailLines.push(line)
   }
 
-  await appendFile(filePath, lines.join('\n') + '\n', 'utf8')
+  // 5. Dehydration stats as tool_result_cleared events
+  const dehydrationLines: string[] = []
+  for (let i = 0; i < result.dehydrationStats.toolResultsCleared; i++) {
+    const event: SessionEvent = {
+      type: 'tool_result_cleared',
+      uuid: randomUUID(),
+      timestamp: now,
+      sessionId,
+      cwd,
+      parentUuid,
+    }
+    parentUuid = event.uuid
+    dehydrationLines.push(JSON.stringify(event))
+  }
+  for (let i = 0; i < result.dehydrationStats.mediaPlaceholdersCreated; i++) {
+    const event: SessionEvent = {
+      type: 'dehydrated_placeholder',
+      uuid: randomUUID(),
+      timestamp: now,
+      sessionId,
+      cwd,
+      parentUuid,
+    }
+    parentUuid = event.uuid
+    dehydrationLines.push(JSON.stringify(event))
+  }
+
+  const allLines = [
+    JSON.stringify(compactedEvent),
+    JSON.stringify(reinjectedEvent),
+    summaryLine,
+    ...tailLines,
+    ...dehydrationLines,
+  ]
+
+  await appendFile(filePath, allLines.join('\n') + '\n', 'utf8')
+}
+
+// ── LoadSessionResult ──
+
+export type LoadSessionResult =
+  | { ok: true; messages: ChatMessage[]; circuitBreakerState?: CircuitBreakerState }
+  | { ok: false; reason: 'not_found' | 'legacy_unavailable' | 'empty' }
+
+export function recoverCircuitBreakerState(events: SessionEvent[]): CircuitBreakerState | undefined {
+  for (const event of events) {
+    if (event.type === 'compact_circuit_breaker_opened') {
+      return {
+        consecutiveFailures: 3,
+        maxFailures: 3,
+        opened: true,
+        openedAt: new Date(event.timestamp).getTime(),
+      }
+    }
+  }
+  return undefined
 }
 
 export async function loadSession(
   cwd: string,
   sessionId: string,
-): Promise<ChatMessage[] | null> {
+): Promise<LoadSessionResult> {
   try {
     const content = await readFile(sessionFilePath(cwd, sessionId), 'utf8')
     const lines = content.trim().split('\n').filter(Boolean)
+    if (lines.length === 0) return { ok: false, reason: 'empty' }
 
-    // Find last compact_boundary
-    let lastBoundaryIndex = -1
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const event = parseEvent(lines[i]!)
-      if (event?.type === 'compact_boundary') {
-        lastBoundaryIndex = i
+    // Check for legacy events first
+    if (hasLegacyEvents(lines)) {
+      return { ok: false, reason: 'legacy_unavailable' }
+    }
+
+    // Reconstruct messages from new event chain
+    const allEvents: SessionEvent[] = []
+    for (const line of lines) {
+      const event = parseEvent(line)
+      if (event) allEvents.push(event)
+    }
+
+    // Find the last compaction-boundary context_compacted event (has compactMetadata, no message)
+    // These are compaction markers; context_compacted events with a message are serialized context_summary messages.
+    let lastCompactedIndex = -1
+    for (let i = allEvents.length - 1; i >= 0; i--) {
+      const ev = allEvents[i]!
+      if (ev.type === 'context_compacted' && ev.compactMetadata && !ev.message) {
+        lastCompactedIndex = i
         break
       }
     }
 
-    const startLine = lastBoundaryIndex >= 0 ? lastBoundaryIndex + 1 : 0
-    const activeEvents: SessionEvent[] = []
-    for (let i = startLine; i < lines.length; i++) {
-      const event = parseEvent(lines[i]!)
-      if (event) activeEvents.push(event)
-    }
-
+    const startIndex = lastCompactedIndex >= 0 ? lastCompactedIndex : 0
     const messages: ChatMessage[] = []
-    for (const event of reconstructSnippedEvents(activeEvents)) {
+
+    for (let i = startIndex; i < allEvents.length; i++) {
+      const event = allEvents[i]!
+      // Skip metadata-only events (compaction markers, tool_result_cleared, dehydrated_placeholder)
+      if (event.type === 'tool_result_cleared' || event.type === 'dehydrated_placeholder') {
+        continue
+      }
+      // Skip compaction-boundary context_compacted events (no message, with compactMetadata)
+      if (event.type === 'context_compacted' && event.compactMetadata && !event.message) {
+        continue
+      }
+      // state_reinjected: unwrap the message
+      if (event.type === 'state_reinjected' && event.message) {
+        messages.push({ ...event.message, id: event.uuid } as ChatMessage)
+        continue
+      }
       const msg = unwrapMessage(event)
       if (msg) messages.push(msg)
     }
 
-    return messages.length > 0 ? messages : null
+    if (messages.length === 0) return { ok: false, reason: 'empty' }
+
+    const circuitBreakerState = recoverCircuitBreakerState(allEvents)
+
+    return { ok: true, messages, circuitBreakerState }
   } catch {
-    return null
-  }
-}
-
-export async function loadContextCollapseState(
-  cwd: string,
-  sessionId: string,
-): Promise<ContextCollapseState | null> {
-  try {
-    const content = await readFile(sessionFilePath(cwd, sessionId), 'utf8')
-    const lines = content.trim().split('\n').filter(Boolean)
-
-    let lastBoundaryIndex = -1
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const event = parseEvent(lines[i]!)
-      if (event?.type === 'compact_boundary') {
-        lastBoundaryIndex = i
-        break
-      }
-    }
-
-    const state = createContextCollapseState()
-    for (let i = lastBoundaryIndex + 1; i < lines.length; i++) {
-      const event = parseEvent(lines[i]!)
-      if (event?.type !== 'context_collapse' || !event.contextCollapseSpan) {
-        continue
-      }
-      if (event.contextCollapseSpan.status !== 'committed') {
-        continue
-      }
-      state.spans.push(event.contextCollapseSpan)
-    }
-
-    return state.spans.length > 0 ? state : null
-  } catch {
-    return null
+    return { ok: false, reason: 'not_found' }
   }
 }
 
@@ -463,6 +407,7 @@ export type SessionMeta = {
   title: string | undefined
   messageCount: number
   updatedAt: number
+  legacy: boolean
 }
 
 export async function listSessions(cwd: string): Promise<SessionMeta[]> {
@@ -485,12 +430,14 @@ export async function listSessions(cwd: string): Promise<SessionMeta[]> {
       const content = await readFile(filePath, 'utf8')
       const lines = content.trim().split('\n').filter(Boolean)
       const title = extractTitleFromEvents(lines)
+      const legacy = hasLegacyEvents(lines)
 
       results.push({
         id,
         title,
         messageCount: lines.length,
         updatedAt: stats.mtime.getTime(),
+        legacy,
       })
     } catch {
       // skip unreadable files
@@ -530,12 +477,11 @@ export async function forkSession(
   sessionId: string,
 ): Promise<string | null> {
   const loaded = await loadSession(cwd, sessionId)
-  if (!loaded || loaded.length === 0) return null
+  if (!loaded.ok || loaded.messages.length === 0) return null
 
   const newId = randomUUID().slice(0, 8)
-  await saveSession(cwd, newId, [{ role: 'system', content: '' }, ...loaded])
+  await saveSession(cwd, newId, [{ role: 'system', content: '' }, ...loaded.messages])
 
-  // Determine fork title
   const allSessions = await listSessions(cwd)
   const source = allSessions.find(s => s.id === sessionId)
   const baseTitle = source?.title ?? 'session'
@@ -580,7 +526,6 @@ export async function cleanupExpiredSessions(
     }
   }
 
-  // Clean up empty directory
   try {
     const remaining = await readdir(dir)
     if (remaining.length === 0) {
@@ -642,6 +587,7 @@ export async function listAllProjects(): Promise<ProjectMeta[]> {
 export type PersistedTranscriptEntry =
   | { kind: 'user' | 'assistant' | 'progress'; body: string }
   | { kind: 'tool'; body: string; toolName: string; status: 'running' | 'success' | 'error' }
+  | { kind: 'legacy'; body: string }
 
 export async function loadTranscript(
   cwd: string,
@@ -652,13 +598,9 @@ export async function loadTranscript(
     const lines = content.trim().split('\n').filter(Boolean)
     const entries: PersistedTranscriptEntry[] = []
 
-    const events = reconstructSnippedEvents(
-      lines
-        .map(line => parseEvent(line))
-        .filter((event): event is SessionEvent => Boolean(event)),
-    )
-
-    for (const event of events) {
+    for (const line of lines) {
+      const event = parseEvent(line)
+      if (!event) continue
 
       const msg = (event.message ?? {}) as Record<string, unknown>
 
@@ -680,24 +622,53 @@ export async function loadTranscript(
             body: JSON.stringify(msg.input ?? ''),
           })
           break
-        case 'summary':
+        case 'context_summary_message':
           entries.push({
             kind: 'assistant',
-            body: `[Context summary: ${msg.compressedCount ?? 0} messages compressed]`,
+            body: `[Context summary: ${typeof msg.compressedCount === 'number' ? msg.compressedCount : '?'} messages compressed]\n${typeof msg.content === 'string' ? msg.content.slice(0, 500) : ''}`,
           })
           break
-        case 'compact_boundary':
+        case 'context_compacted':
           entries.push({
             kind: 'assistant',
             body: `[Context compacted: ${event.compactMetadata?.preTokens ?? '?'} → ${event.compactMetadata?.postTokens ?? '?'} tokens]`,
           })
           break
-        case 'snip_boundary':
+        case 'state_reinjected':
           entries.push({
             kind: 'assistant',
-            body: `[Snipped earlier context: removed ${event.snipMetadata?.removedCount ?? '?'} messages, freed ~${event.snipMetadata?.tokensFreed ?? '?'} tokens]`,
+            body: `[State restored after compaction]`,
           })
           break
+        case 'tool_result_cleared':
+          entries.push({
+            kind: 'progress',
+            body: `[Tool result cleared for context space]`,
+          })
+          break
+        case 'dehydrated_placeholder':
+          entries.push({
+            kind: 'progress',
+            body: `[Content dehydrated for context space]`,
+          })
+          break
+        case 'compact_circuit_breaker_opened':
+          entries.push({
+            kind: 'assistant',
+            body: `[Context compaction circuit breaker opened — auto compaction disabled. Use /compact to retry manually.]`,
+          })
+          break
+        // Legacy event types — render as incompatible marker
+        default: {
+          const eventType = event.type as string
+          if (LEGACY_EVENT_TYPES.has(eventType) || eventType === 'summary') {
+            entries.push({
+              kind: 'legacy',
+              body: `[Legacy session: created with an older version of MiniCode, cannot be fully reconstructed.]`,
+            })
+          }
+          break
+        }
       }
     }
 
@@ -706,3 +677,5 @@ export async function loadTranscript(
     return null
   }
 }
+
+export { hasLegacyEvents }
