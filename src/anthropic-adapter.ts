@@ -15,11 +15,7 @@ const BASE_RETRY_DELAY_MS = 500
 const MAX_RETRY_DELAY_MS = 8_000
 
 type AnthropicContentBlock =
-  | {
-      type: 'text'
-      text: string
-      cache_control?: { type: 'ephemeral'; ttl?: '5m' | '1h' }
-    }
+  | { type: 'text'; text: string }
   | { type: 'tool_use'; id: string; name: string; input: unknown }
   | { type: 'tool_result'; tool_use_id: string; content: string; is_error?: boolean }
   | { type: string; [key: string]: unknown }
@@ -27,17 +23,6 @@ type AnthropicContentBlock =
 type AnthropicMessage = {
   role: 'user' | 'assistant'
   content: AnthropicContentBlock[]
-}
-
-type AnthropicSystemBlock = Extract<AnthropicContentBlock, {
-  type: 'text'
-}>
-
-type AnthropicToolDefinition = {
-  name: string
-  description: string
-  input_schema: Record<string, unknown>
-  cache_control?: { type: 'ephemeral'; ttl?: '5m' | '1h' }
 }
 
 type AnthropicUsage = {
@@ -200,21 +185,8 @@ function parseAssistantText(content: string): {
   return { content: trimmed }
 }
 
-function createEphemeralCacheControl(): { type: 'ephemeral' } {
-  return { type: 'ephemeral' }
-}
-
-function toTextBlock(
-  text: string,
-  options?: {
-    cache?: boolean
-  },
-): AnthropicSystemBlock {
-  return {
-    type: 'text',
-    text,
-    ...(options?.cache ? { cache_control: createEphemeralCacheControl() } : {}),
-  }
+function toTextBlock(text: string): AnthropicContentBlock {
+  return { type: 'text', text }
 }
 
 function normalizeAnthropicUsage(usage: AnthropicUsage | undefined): ProviderUsage | undefined {
@@ -231,6 +203,8 @@ function normalizeAnthropicUsage(usage: AnthropicUsage | undefined): ProviderUsa
     outputTokens,
     totalTokens,
     source: 'anthropic',
+    cacheReadInputTokens: usage.cache_read_input_tokens,
+    cacheCreationInputTokens: usage.cache_creation_input_tokens,
   }
 }
 
@@ -259,43 +233,21 @@ function pushAnthropicMessage(
 }
 
 function toAnthropicMessages(messages: ChatMessage[]): {
-  system: AnthropicSystemBlock[]
+  system: string
   messages: AnthropicMessage[]
-  explicitBreakpointCount: number
 } {
-  const systemMessages = messages.filter((message): message is Extract<ChatMessage, {
-    role: 'system'
-  }> => {
-    return message.role === 'system' && message.content.trim().length > 0
-  })
-  const system = systemMessages.map((message, index) =>
-    toTextBlock(message.content, {
-      cache: index === systemMessages.length - 1,
-    }),
-  )
+  const system = messages
+    .filter(message => message.role === 'system')
+    .map(message => message.content)
+    .join('\n\n')
 
   const converted: AnthropicMessage[] = []
-  const metaUserIndices = messages
-    .map((message, index) => ({ message, index }))
-    .filter(({ message }) => message.role === 'user' && message.isMeta)
-    .map(({ index }) => index)
-  const lastMetaUserIndex = metaUserIndices.at(-1)
-  let explicitBreakpointCount = 0
 
-  if (system.length > 0) {
-    explicitBreakpointCount += 1
-  }
-
-  for (const [index, message] of messages.entries()) {
+  for (const message of messages) {
     if (message.role === 'system') continue
 
     if (message.role === 'user') {
-      pushAnthropicMessage(converted, 'user', toTextBlock(message.content, {
-        cache: message.isMeta && index === lastMetaUserIndex,
-      }))
-      if (message.isMeta && index === lastMetaUserIndex) {
-        explicitBreakpointCount += 1
-      }
+      pushAnthropicMessage(converted, 'user', toTextBlock(message.content))
       continue
     }
 
@@ -357,7 +309,7 @@ function toAnthropicMessages(messages: ChatMessage[]): {
     }
   }
 
-  return { system, messages: converted, explicitBreakpointCount }
+  return { system, messages: converted }
 }
 
 export class AnthropicModelAdapter implements ModelAdapter {
@@ -390,17 +342,11 @@ export class AnthropicModelAdapter implements ModelAdapter {
       model: runtime.model,
       system: payload.system,
       messages: payload.messages,
-      tools: this.tools.list().map((tool, index, tools): AnthropicToolDefinition => ({
+      tools: this.tools.list().map(tool => ({
         name: tool.name,
         description: tool.description,
         input_schema: tool.inputSchema,
-        ...(index === tools.length - 1
-          ? { cache_control: createEphemeralCacheControl() }
-          : {}),
       })),
-      ...(payload.explicitBreakpointCount + (this.tools.list().length > 0 ? 1 : 0) < 4
-        ? { cache_control: createEphemeralCacheControl() }
-        : {}),
       max_tokens: maxOutputTokens,
     }
 

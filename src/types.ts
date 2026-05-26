@@ -3,6 +3,8 @@ export type ProviderUsage = {
   outputTokens: number
   totalTokens: number
   source: string
+  cacheReadInputTokens?: number
+  cacheCreationInputTokens?: number
 }
 
 export type ProviderUsageMetadata = {
