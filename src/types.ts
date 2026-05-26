@@ -22,7 +22,7 @@ export type MessageIdentity = {
 
 export type ChatMessage =
   | ({ role: 'system'; content: string } & MessageIdentity)
-  | ({ role: 'user'; content: string } & MessageIdentity)
+  | ({ role: 'user'; content: string; isMeta?: boolean; metaKind?: 'ephemeral_knowledge' } & MessageIdentity)
   | ({ role: 'assistant_thinking'; blocks: ProviderThinkingBlock[] } & MessageIdentity)
   | ({ role: 'assistant'; content: string } & ProviderUsageMetadata & MessageIdentity)
   | ({ role: 'assistant_progress'; content: string } & ProviderUsageMetadata & MessageIdentity)
@@ -95,4 +95,17 @@ export type CompressionResult = {
   removedCount: number
   tokensBefore: number
   tokensAfter: number
+}
+
+export type ContextSection = {
+  name: string
+  layer: 1 | 2 | 3 | 4
+  tokensEstimate: number
+  contentSummary: string
+}
+
+export type CompiledContextRuntime = {
+  system: string
+  messages: ChatMessage[]
+  sections: ContextSection[]
 }
