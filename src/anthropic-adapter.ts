@@ -244,7 +244,7 @@ function pushAnthropicMessage(
  * This prevents cache misses caused by key ordering differences
  * in tool schemas and tool_use.input.
  */
-function stableJson(value: unknown): string {
+export function stableJson(value: unknown): string {
   if (value === null || typeof value !== 'object') {
     return JSON.stringify(value)
   }
@@ -258,7 +258,7 @@ function stableJson(value: unknown): string {
   return '{' + pairs.join(',') + '}'
 }
 
-function toAnthropicMessages(messages: ChatMessage[]): {
+export function toAnthropicMessages(messages: ChatMessage[]): {
   system: SystemBlock[]
   messages: AnthropicMessage[]
 } {
