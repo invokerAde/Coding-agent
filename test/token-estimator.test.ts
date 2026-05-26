@@ -1,12 +1,23 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import type { ChatMessage } from '../src/types.js'
+import type { ChatMessage, CompiledContextRuntime } from '../src/types.js'
 import {
   estimateMessageTokens,
   estimateMessagesTokens,
   computeContextStats,
   tokenCountWithEstimation,
 } from '../src/utils/token-estimator.js'
+
+function makeRuntime(messages: ChatMessage[]): CompiledContextRuntime {
+  return {
+    system: '',
+    l1StaticLedger: '',
+    l2DynamicEnvironment: '',
+    messages,
+    sections: [],
+    compactionScope: 'L4-only',
+  }
+}
 
 describe('estimateMessageTokens', () => {
   it('estimates tokens for a system message', () => {
@@ -91,7 +102,7 @@ describe('computeContextStats', () => {
       { role: 'system', content: 'Hello' },
       { role: 'user', content: 'Test' },
     ]
-    const stats = computeContextStats(messages, 'claude-sonnet-4-6')
+    const stats = computeContextStats(makeRuntime(messages), 'claude-sonnet-4-6', messages)
     assert.equal(stats.warningLevel, 'normal')
     assert.ok(stats.utilization < 0.01, 'utilization should be very low')
     assert.ok(stats.estimatedTokens > 0)
@@ -103,7 +114,7 @@ describe('computeContextStats', () => {
     const messages: ChatMessage[] = [
       { role: 'system', content: 'x'.repeat(600_000) },
     ]
-    const stats = computeContextStats(messages, 'deepseek-chat')
+    const stats = computeContextStats(makeRuntime(messages), 'deepseek-chat', messages)
     assert.ok(
       stats.warningLevel === 'blocked' || stats.warningLevel === 'critical',
       `expected blocked or critical, got ${stats.warningLevel}`,
@@ -113,13 +124,13 @@ describe('computeContextStats', () => {
 
   it('computes warning level for medium messages', () => {
     // effectiveInput for claude-sonnet-4-6 = 184000
-    // 50% of 184000 = 92000 tokens
-    // at ratio 3.5 for system, 92000 * 3.5 = 322000 chars
+    // ELEVATED threshold = 70% of 184000 = 128800 tokens
+    // at ratio 3.5 for system, 128800 * 3.5 = 450800 chars
     const messages: ChatMessage[] = [
-      { role: 'system', content: 'x'.repeat(160_000) },
-      { role: 'user', content: 'x'.repeat(160_000) },
+      { role: 'system', content: 'x'.repeat(250_000) },
+      { role: 'user', content: 'x'.repeat(200_000) },
     ]
-    const stats = computeContextStats(messages, 'claude-sonnet-4-6')
+    const stats = computeContextStats(makeRuntime(messages), 'claude-sonnet-4-6', messages)
     assert.ok(
       stats.warningLevel === 'warning' || stats.warningLevel === 'critical',
       `expected warning or critical, got ${stats.warningLevel} (util: ${stats.utilization})`,
@@ -131,7 +142,7 @@ describe('computeContextStats', () => {
     const messages: ChatMessage[] = [
       { role: 'user', content: 'x'.repeat(1_000_000) },
     ]
-    const stats = computeContextStats(messages, 'deepseek-chat')
+    const stats = computeContextStats(makeRuntime(messages), 'deepseek-chat', messages)
     assert.equal(stats.utilization, 1)
   })
 })
