@@ -7,13 +7,14 @@ import {
   findMatchingSlashCommands,
   tryHandleLocalCommand,
 } from './cli-commands.js'
-import { loadRuntimeConfig } from './config.js'
+import { loadRuntimeConfig, type RuntimeConfig } from './config.js'
 import { forkSession } from './session.js'
 import { maybeHandleManagementCommand } from './manage-cli.js'
 import { summarizeMcpServers } from './mcp-status.js'
 import { MockModelAdapter } from './mock-model.js'
 import { PermissionManager } from './permissions.js'
-import { buildSystemPrompt } from './prompt.js'
+import { compileContextRuntime, type CompilerDeps } from './context-compiler.js'
+import { loadEphemeralKnowledge, type EphemeralKnowledgeBlock } from './memory.js'
 import { createDefaultToolRegistry, hydrateMcpTools } from './tools/index.js'
 import type { ChatMessage } from './types.js'
 import { renderBanner } from './ui.js'
@@ -58,7 +59,7 @@ async function main(): Promise<void> {
   }
 
   const isInteractiveTerminal = Boolean(process.stdin.isTTY && process.stdout.isTTY)
-  let runtime = null
+  let runtime: RuntimeConfig | null = null
   try {
     runtime = await loadRuntimeConfig()
   } catch {
@@ -82,26 +83,32 @@ async function main(): Promise<void> {
     process.env.MINI_CODE_MODEL_MODE === 'mock'
       ? new MockModelAdapter()
       : new AnthropicModelAdapter(tools, loadRuntimeConfig)
-  let messages: ChatMessage[] = [
-    {
-      role: 'system',
-      content: await buildSystemPrompt(cwd, permissions.getSummary(), {
-        skills: tools.getSkills(),
-        mcpServers: tools.getMcpServers(),
-      }),
-    },
-  ]
+  let sessionMessages: ChatMessage[] = []
   const contentReplacementState = createContentReplacementState()
   const contextCollapseState = createContextCollapseState()
 
-  async function refreshSystemPrompt(): Promise<void> {
-    messages[0] = {
-      role: 'system',
-      content: await buildSystemPrompt(cwd, permissions.getSummary(), {
-        skills: tools.getSkills(),
-        mcpServers: tools.getMcpServers(),
-      }),
+  let ephemeralKnowledgeCache: EphemeralKnowledgeBlock[] | null = null
+
+  async function getCompilerDeps(): Promise<CompilerDeps> {
+    if (!ephemeralKnowledgeCache) {
+      ephemeralKnowledgeCache = await loadEphemeralKnowledge(cwd)
     }
+    return {
+      cwd,
+      permissionSummary: permissions.getSummary(),
+      skills: tools.getSkills(),
+      mcpServers: tools.getMcpServers(),
+      model: runtime?.model,
+      ephemeralKnowledge: ephemeralKnowledgeCache,
+    }
+  }
+
+  async function refreshEphemeralKnowledge(): Promise<void> {
+    ephemeralKnowledgeCache = null
+  }
+
+  async function refreshSystemPrompt(): Promise<void> {
+    // No-op: the compiler builds system on each model call
   }
 
   try {
@@ -123,7 +130,7 @@ async function main(): Promise<void> {
         runtime,
         tools,
         model,
-        messages,
+        sessionMessages,
         cwd,
         permissions,
         contentReplacementState,
@@ -139,7 +146,7 @@ async function main(): Promise<void> {
     console.log(
       renderBanner(runtime, cwd, permissions.getSummary(), {
         transcriptCount: 0,
-        messageCount: messages.length,
+        messageCount: sessionMessages.length,
         skillCount: tools.getSkills().length,
         mcpTotalCount: mcpStatus.total,
         mcpConnectedCount: mcpStatus.connected,
@@ -176,8 +183,12 @@ async function main(): Promise<void> {
             continue
           }
 
+          const compilerDeps = await getCompilerDeps()
+          const compileResult = compileContextRuntime(sessionMessages, compilerDeps)
+          const modelMessages = compileResult.messages
+
           const result = await applyContextCollapseIfNeeded(
-            messages,
+            modelMessages,
             runtime.model,
             model,
             contextCollapseState,
@@ -198,6 +209,9 @@ async function main(): Promise<void> {
             )
             continue
           }
+
+          const l3Count = compileResult.messages.length - sessionMessages.length
+          sessionMessages = result.messages.slice(l3Count)
 
           const savedTokens = result.spans.reduce(
             (sum, span) => sum + Math.max(0, span.tokensBefore - span.tokensAfter),
@@ -231,25 +245,28 @@ async function main(): Promise<void> {
         continue
       }
 
-      await refreshSystemPrompt()
-      messages = [...messages, { role: 'user', content: input }]
+      await refreshEphemeralKnowledge()
+      sessionMessages = [...sessionMessages, { role: 'user', content: input }]
       permissions.beginTurn()
       try {
-        messages = await runAgentTurn({
+        const compilerDeps = await getCompilerDeps()
+        const result = await runAgentTurn({
           model,
           tools,
-          messages,
+          sessionMessages,
+          compilerDeps,
           cwd,
           permissions,
           modelName: runtime?.model ?? '',
           contentReplacementState,
           contextCollapseState,
         })
+        sessionMessages = result.sessionMessages
       } catch (error) {
         const message =
           error instanceof Error ? error.message : String(error)
-        messages = [
-          ...messages,
+        sessionMessages = [
+          ...sessionMessages,
           {
             role: 'assistant',
             content: `请求失败: ${message}`,
@@ -259,7 +276,7 @@ async function main(): Promise<void> {
         permissions.endTurn()
       }
 
-      const lastAssistant = [...messages]
+      const lastAssistant = [...sessionMessages]
         .reverse()
         .find(message => message.role === 'assistant')
 
