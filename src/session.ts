@@ -22,7 +22,7 @@ const LEGACY_EVENT_TYPES = new Set([
   'collapse',
 ])
 
-type EventType = 'system' | 'user' | 'assistant' | 'thinking' | 'progress' | 'tool_call' | 'tool_result' | 'context_compacted' | 'context_summary_message' | 'state_reinjected' | 'tool_result_cleared' | 'dehydrated_placeholder' | 'compact_circuit_breaker_opened' | 'rename'
+type EventType = 'system' | 'user' | 'assistant' | 'thinking' | 'progress' | 'tool_call' | 'tool_result' | 'context_compacted' | 'context_summary_message' | 'state_reinjected' | 'tool_result_cleared' | 'dehydrated_placeholder' | 'compact_circuit_breaker_opened' | 'breaker_reset' | 'rename'
 
 type SessionEvent = {
   type: EventType
@@ -199,6 +199,31 @@ export async function saveSession(
 }
 
 /**
+ * Write a breaker boundary event independently of compaction success/failure.
+ * Used by both auto-compact failure (opened) and manual compact success (reset).
+ */
+export async function appendBreakerEvent(
+  cwd: string,
+  sessionId: string,
+  eventType: 'compact_circuit_breaker_opened' | 'breaker_reset',
+): Promise<void> {
+  const dir = projectDir(cwd)
+  const filePath = sessionFilePath(cwd, sessionId)
+  await mkdir(dir, { recursive: true })
+
+  const lastUuid = await readLastEventUuid(filePath)
+  const event: SessionEvent = {
+    type: eventType,
+    uuid: randomUUID(),
+    timestamp: new Date().toISOString(),
+    sessionId,
+    cwd,
+    parentUuid: lastUuid,
+  }
+  await appendFile(filePath, JSON.stringify(event) + '\n', 'utf8')
+}
+
+/**
  * Write compaction events using the new event model.
  * Writes context_compacted, state_reinjected, context_summary_message, and tail events to the session log.
  */
@@ -232,20 +257,6 @@ export async function appendCompactionEvents(
   parentUuid = compactedEvent.uuid
 
   const allLines: string[] = [JSON.stringify(compactedEvent)]
-
-  // If breaker just opened, write compact_circuit_breaker_opened
-  if (result.breakerJustOpened) {
-    const breakerEvent: SessionEvent = {
-      type: 'compact_circuit_breaker_opened',
-      uuid: randomUUID(),
-      timestamp: now,
-      sessionId,
-      cwd,
-      parentUuid,
-    }
-    parentUuid = breakerEvent.uuid
-    allLines.push(JSON.stringify(breakerEvent))
-  }
 
   // 2. state_reinjected event
   const reinjectedEvent: SessionEvent = {
@@ -312,7 +323,12 @@ export type LoadSessionResult =
   | { ok: false; reason: 'not_found' | 'legacy_unavailable' | 'empty' }
 
 export function recoverCircuitBreakerState(events: SessionEvent[]): CircuitBreakerState | undefined {
-  for (const event of events) {
+  // Scan for the last breaker boundary event to determine current state
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i]!
+    if (event.type === 'breaker_reset') {
+      return undefined  // breaker was manually reset, not opened
+    }
     if (event.type === 'compact_circuit_breaker_opened') {
       return {
         consecutiveFailures: 3,
@@ -664,6 +680,12 @@ export async function loadTranscript(
           entries.push({
             kind: 'assistant',
             body: `[Context compaction circuit breaker opened — auto compaction disabled. Use /compact to retry manually.]`,
+          })
+          break
+        case 'breaker_reset':
+          entries.push({
+            kind: 'assistant',
+            body: `[Context compaction circuit breaker reset — auto compaction re-enabled.]`,
           })
           break
         // Legacy event types — render as incompatible marker
