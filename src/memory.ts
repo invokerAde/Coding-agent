@@ -18,6 +18,7 @@ export type MemoryFileInfo = ContextFile & {
 export type EphemeralKnowledgeBlock = {
   content: string
   source: string
+  filePath: string
   charCount: number
 }
 
@@ -254,6 +255,7 @@ export async function loadEphemeralKnowledge(
     blocks.push({
       content: truncated,
       source: path.basename(file.path),
+      filePath: file.path,
       charCount: truncated.length,
     })
     remaining -= truncated.length
@@ -267,8 +269,16 @@ export async function loadMemory(cwd: string, homeDir?: string, scanRoot?: strin
   if (blocks.length === 0) return ''
 
   const sections: string[] = ['# Instructions']
+  let remaining = MAX_TOTAL_CHARS
+
   for (const block of blocks) {
-    sections.push(`## ${block.source}\n\n${block.content}`)
+    if (remaining <= 0) {
+      sections.push('_Additional instruction content omitted after reaching the prompt budget._')
+      break
+    }
+    sections.push(`## ${renderScope(block.filePath)}\n\n${block.content}`)
+    remaining -= block.charCount
   }
+
   return sections.join('\n\n')
 }
