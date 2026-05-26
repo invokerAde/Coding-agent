@@ -87,7 +87,6 @@ function messageId(message: ChatMessage, index: number): string {
 
 function isBoundaryMessage(message: ChatMessage): boolean {
   return (
-    message.role === 'system' ||
     message.role === 'context_summary' ||
     message.role === 'snip_boundary'
   )

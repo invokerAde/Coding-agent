@@ -128,6 +128,7 @@ export async function runAgentTurn(args: {
   onSnipCompact?: (result: SnipCompactResult) => void | Promise<void>
   onContextCollapse?: (result: ContextCollapseResult) => void | Promise<void>
   onContextStats?: (stats: import('./utils/token-estimator.js').ContextStats) => void
+  onCompiledRuntime?: (runtime: import('./types.js').CompiledContextRuntime) => void | Promise<void>
   contentReplacementState?: ContentReplacementState
   contextCollapseState?: ContextCollapseState
 }): Promise<{ sessionMessages: ChatMessage[]; runtime: CompiledContextRuntime }> {
@@ -180,6 +181,7 @@ export async function runAgentTurn(args: {
 
   for (let step = 0; maxSteps == null || step < maxSteps; step++) {
     let runtime = compileCurrent()
+    await args.onCompiledRuntime?.(runtime)
     let modelMessages = runtime.messages
     let latestStats: import('./utils/token-estimator.js').ContextStats | null = null
 
