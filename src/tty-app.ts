@@ -24,6 +24,7 @@ import {
   listSessions,
   renameSession,
   appendCompactionEvents,
+  appendBreakerEvent,
   loadTranscript,
   forkSession,
   cleanupExpiredSessions,
@@ -832,6 +833,7 @@ async function handleInput(
         args.sessionMessages.push(...result.messages)
         args.alreadySavedCount = args.sessionMessages.length - 1
         args.circuitBreaker.reset()
+        await appendBreakerEvent(args.cwd, args.sessionId, 'breaker_reset')
         const savedPct = Math.round((1 - result.tokensAfter / result.tokensBefore) * 100)
         const savedTokens = result.tokensBefore - result.tokensAfter
         state.compressionStatus = `ctx -${savedPct}% (saved ${savedTokens >= 1000 ? `${Math.round(savedTokens / 1000)}K` : savedTokens} tokens)`
@@ -1077,6 +1079,7 @@ async function handleInput(
       sessionMessages: args.sessionMessages,
       compilerDeps: deps,
       cwd: args.cwd,
+      sessionId: args.sessionId,
       permissions: args.permissions,
       modelName: args.runtime?.model ?? '',
       circuitBreaker: args.circuitBreaker,
@@ -1099,6 +1102,7 @@ async function handleInput(
           result,
         )
         if (result.breakerJustOpened) {
+          await appendBreakerEvent(args.cwd, args.sessionId, 'compact_circuit_breaker_opened')
           args.circuitBreaker.acknowledgeEdge()
           pushTranscriptEntry(state, {
             kind: 'assistant',

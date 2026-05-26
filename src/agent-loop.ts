@@ -14,6 +14,7 @@ import {
   CircuitBreakerStore,
 } from './compact/auto-compact-pipeline.js'
 import type { AutoCompactPipelineResult } from './compact/auto-compact-pipeline.js'
+import { appendBreakerEvent } from './session.js'
 import { computeContextStatsFromRuntime } from './utils/token-estimator.js'
 import {
   applyToolResultBudget,
@@ -97,6 +98,7 @@ export async function runAgentTurn(args: {
   sessionMessages: ChatMessage[]
   compilerDeps: CompilerDeps
   cwd: string
+  sessionId?: string
   permissions?: PermissionManager
   maxSteps?: number
   modelName?: string
@@ -187,6 +189,11 @@ export async function runAgentTurn(args: {
               }
             } catch {
               if (cb.isOpen) {
+                if (cb.breakerJustOpened && args.sessionId) {
+                  appendBreakerEvent(args.cwd, args.sessionId, 'compact_circuit_breaker_opened')
+                    .then(() => cb.acknowledgeEdge())
+                    .catch(() => {})
+                }
                 args.onProgressMessage?.(
                   'Context compaction circuit breaker opened after repeated failures. ' +
                   'Use /compact to retry manually, or /clear to start fresh.',
