@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import readline from 'node:readline'
 import process from 'node:process'
+import { stat } from 'node:fs/promises'
 import { AnthropicModelAdapter } from './anthropic-adapter.js'
 import {
   completeSlashCommand,
@@ -13,7 +14,7 @@ import { maybeHandleManagementCommand } from './manage-cli.js'
 import { summarizeMcpServers } from './mcp-status.js'
 import { MockModelAdapter } from './mock-model.js'
 import { PermissionManager } from './permissions.js'
-import { compileContextRuntime, type CompilerDeps } from './context-compiler.js'
+import type { CompilerDeps } from './context-compiler.js'
 import { loadEphemeralKnowledge, type EphemeralKnowledgeBlock } from './memory.js'
 import { createDefaultToolRegistry, hydrateMcpTools } from './tools/index.js'
 import type { ChatMessage } from './types.js'
@@ -21,14 +22,22 @@ import { renderBanner } from './ui.js'
 import { runTtyApp } from './tty-app.js'
 import { runAgentTurn } from './agent-loop.js'
 import {
-  applyContextCollapseIfNeeded,
-  createContextCollapseState,
-} from './compact/context-collapse.js'
+  runAutoCompactPipeline,
+  CircuitBreakerStore,
+} from './compact/auto-compact-pipeline.js'
 import { createContentReplacementState } from './utils/tool-result-storage.js'
+import { resolveLaunchContext } from './launch-context.js'
 
 async function main(): Promise<void> {
+  const launch = resolveLaunchContext(process.argv.slice(2))
+  const cwdStats = await stat(launch.cwd).catch(() => null)
+  if (!cwdStats?.isDirectory()) {
+    throw new Error(`Workspace directory does not exist: ${launch.cwd}`)
+  }
+
+  process.chdir(launch.cwd)
   const cwd = process.cwd()
-  const argv = process.argv.slice(2)
+  const argv = launch.argv
 
   let resumeTarget: string | 'picker' | undefined
   const resumeIndex = argv.indexOf('--resume')
@@ -61,7 +70,7 @@ async function main(): Promise<void> {
   const isInteractiveTerminal = Boolean(process.stdin.isTTY && process.stdout.isTTY)
   let runtime: RuntimeConfig | null = null
   try {
-    runtime = await loadRuntimeConfig()
+    runtime = await loadRuntimeConfig(cwd)
   } catch {
     runtime = null
   }
@@ -82,10 +91,9 @@ async function main(): Promise<void> {
   const model =
     process.env.MINI_CODE_MODEL_MODE === 'mock'
       ? new MockModelAdapter()
-      : new AnthropicModelAdapter(tools, loadRuntimeConfig)
+      : new AnthropicModelAdapter(tools, () => loadRuntimeConfig(cwd))
   let sessionMessages: ChatMessage[] = []
   const contentReplacementState = createContentReplacementState()
-  const contextCollapseState = createContextCollapseState()
 
   let ephemeralKnowledgeCache: EphemeralKnowledgeBlock[] | null = null
 
@@ -134,10 +142,10 @@ async function main(): Promise<void> {
         cwd,
         permissions,
         contentReplacementState,
-        contextCollapseState,
         sessionId,
         alreadySavedCount: 0,
         resumeTarget: resolvedResumeTarget,
+        circuitBreaker: new CircuitBreakerStore(),
       })
       return
     }
@@ -178,48 +186,37 @@ async function main(): Promise<void> {
         }
 
         if (input === '/collapse') {
+          console.log('\n/collapse has been merged into /compact. Use /compact instead.\n')
+          continue
+        }
+
+        if (input === '/snip') {
+          console.log('\n/snip has been merged into /compact. Use /compact instead.\n')
+          continue
+        }
+
+        if (input === '/compact') {
           if (!runtime?.model) {
-            console.log('\nNo model configured. Cannot collapse context.\n')
+            console.log('\nNo model configured. Cannot compact.\n')
             continue
           }
 
-          const compilerDeps = await getCompilerDeps()
-          const compileResult = compileContextRuntime(sessionMessages, compilerDeps)
-          const modelMessages = compileResult.messages
-
-          const result = await applyContextCollapseIfNeeded(
-            modelMessages,
+          const result = await runAutoCompactPipeline(
+            sessionMessages,
             runtime.model,
             model,
-            contextCollapseState,
-            {
-              utilizationThreshold: 0,
-              reason: 'manual',
-            },
+            'manual',
           )
-          contextCollapseState.spans = [...result.state.spans]
-          contextCollapseState.enabled = result.state.enabled
-          contextCollapseState.consecutiveFailures = result.state.consecutiveFailures
-
-          if (!result.collapsed) {
+          if (result) {
+            sessionMessages = result.messages
+            const savedPct = Math.round((1 - result.tokensAfter / result.tokensBefore) * 100)
+            const savedTokens = result.tokensBefore - result.tokensAfter
             console.log(
-              result.state.enabled
-                ? '\nNothing safe to collapse.\n'
-                : '\nContext collapse is disabled after repeated summary failures.\n',
+              `\nContext compressed: ${result.removedCount} messages summarized. ${savedPct}% reduction (${savedTokens >= 1000 ? `${Math.round(savedTokens / 1000)}K` : savedTokens} tokens saved).\n`,
             )
-            continue
+          } else {
+            console.log('\nCould not compress further. The conversation may already be minimal.\n')
           }
-
-          const l3Count = compileResult.messages.length - sessionMessages.length
-          sessionMessages = result.messages.slice(l3Count)
-
-          const savedTokens = result.spans.reduce(
-            (sum, span) => sum + Math.max(0, span.tokensBefore - span.tokensAfter),
-            0,
-          )
-          console.log(
-            `\nContext collapse projected ${result.spans.length} span${result.spans.length === 1 ? '' : 's'} into model-visible summaries, saving ~${Math.round(savedTokens)} tokens. Original transcript is preserved.\n`,
-          )
           continue
         }
 
@@ -259,7 +256,6 @@ async function main(): Promise<void> {
           permissions,
           modelName: runtime?.model ?? '',
           contentReplacementState,
-          contextCollapseState,
         })
         sessionMessages = result.sessionMessages
       } catch (error) {
