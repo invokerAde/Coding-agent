@@ -431,6 +431,16 @@ function buildStateReinjectionPayload(messages: ChatMessage[]): StateReinjection
 
   // ── agentState: concatenated recent assistant_progress ──
   let agentState: string | undefined
+  // Also check previous state_reinjection for cached agentState
+  if (!agentState) {
+    for (let i = recentMessages.length - 1; i >= 0; i--) {
+      const msg = recentMessages[i]
+      if (msg?.role === 'state_reinjection' && (msg as { agentState?: string }).agentState) {
+        agentState = (msg as { agentState?: string }).agentState
+        break
+      }
+    }
+  }
   const progressSnippets: string[] = []
   for (const msg of recentMessages) {
     if (msg.role === 'assistant_progress') {
@@ -451,11 +461,25 @@ function buildStateReinjectionPayload(messages: ChatMessage[]): StateReinjection
   for (let i = recentMessages.length - 1; i >= 0; i--) {
     const msg = recentMessages[i]
     if (msg?.role === 'tool_result' && fileEditToolNames.has(msg.toolName)) {
-      const path = (msg as { toolName?: string }).toolName
-      if (path && !seenFiles.has(path)) {
-        seenFiles.add(path)
+      // Extract the real file path from the corresponding tool call
+      let filePath: string | null = null
+      // Look backwards from this tool_result to find its matching assistant_tool_call
+      for (let j = i - 1; j >= 0; j--) {
+        const prev = recentMessages[j]
+        if (prev?.role === 'assistant_tool_call' && prev.toolUseId === msg.toolUseId) {
+          const input = prev.input as Record<string, unknown> | undefined
+          if (input?.file_path && typeof input.file_path === 'string') {
+            filePath = input.file_path
+          } else if (input?.path && typeof input.path === 'string') {
+            filePath = input.path
+          }
+          break
+        }
+      }
+      if (filePath && !seenFiles.has(filePath)) {
+        seenFiles.add(filePath)
         const preview = msg.content.slice(0, 300)
-        snippetParts.push(`### ${/* use toolName as proxy for path */ ''}\n${preview}`)
+        snippetParts.push(`### ${filePath}\n${preview}`)
         if (snippetParts.length >= 3) break
       }
     }
@@ -464,10 +488,32 @@ function buildStateReinjectionPayload(messages: ChatMessage[]): StateReinjection
     activeFileSnippets = snippetParts.join('\n\n')
   }
 
+  // ── toolState: recent active tool names and last failure summary ──
+  let toolState: string | undefined
+  const seenToolNames = new Set<string>()
+  const toolEntries: string[] = []
+  for (let i = recentMessages.length - 1; i >= 0; i--) {
+    const msg = recentMessages[i]
+    if (msg?.role === 'assistant_tool_call' && !seenToolNames.has(msg.toolName)) {
+      seenToolNames.add(msg.toolName)
+      toolEntries.unshift(msg.toolName)
+    }
+    if (msg?.role === 'tool_result' && msg.isError) {
+      const errPreview = msg.content.slice(0, 100)
+      toolEntries.push(`[ERROR ${msg.toolName}]: ${errPreview}`)
+    }
+  }
+  if (toolEntries.length > 0) {
+    const unique = [...new Set(toolEntries)]
+    toolState = unique.join('; ')
+    if (toolState.length > 500) toolState = toolState.slice(0, 500) + '...'
+  }
+
   return {
     currentPlan,
     activeFiles: activeFiles.slice(0, 5),
     activeFileSnippets,
+    toolState,
     agentState,
     nextStep,
   }
@@ -513,6 +559,7 @@ function buildStateReinjectionMessage(
     plan: payload.currentPlan ?? payload.plan,
     activeFiles: payload.activeFiles,
     toolState: payload.toolState,
+    agentState: payload.agentState,
   }
 }
 

@@ -52,6 +52,7 @@ export type ChatMessage =
       plan?: string
       activeFiles?: string[]
       toolState?: string
+      agentState?: string
     } & MessageIdentity)
   | ({
       role: 'dehydrated_placeholder'
