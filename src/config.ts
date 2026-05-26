@@ -43,7 +43,6 @@ export const MINI_CODE_MCP_PATH = path.join(MINI_CODE_DIR, 'mcp.json')
 export const MINI_CODE_MCP_TOKENS_PATH = path.join(MINI_CODE_DIR, 'mcp-tokens.json')
 export const MINI_CODE_PROJECTS_DIR = path.join(MINI_CODE_DIR, 'projects')
 export const CLAUDE_SETTINGS_PATH = path.join(os.homedir(), '.claude', 'settings.json')
-export const PROJECT_MCP_PATH = path.join(process.cwd(), '.mcp.json')
 
 function stripBom(content: string): string {
   return content.replace(/^\uFEFF/, '')
@@ -174,12 +173,14 @@ function mergeSettings(
   }
 }
 
-export async function loadEffectiveSettings(): Promise<MiniCodeSettings> {
+export async function loadEffectiveSettings(
+  cwd = process.cwd(),
+): Promise<MiniCodeSettings> {
   const [claudeSettings, globalMcpConfig, projectMcpConfig, miniCodeSettings] =
     await Promise.all([
       readSettingsFile(CLAUDE_SETTINGS_PATH),
       readMcpConfigFile(MINI_CODE_MCP_PATH),
-      readMcpConfigFile(PROJECT_MCP_PATH),
+      readMcpConfigFile(getMcpConfigPath('project', cwd)),
       readSettingsFile(MINI_CODE_SETTINGS_PATH),
     ])
   return mergeSettings(
@@ -204,8 +205,10 @@ export async function saveMiniCodeSettings(
   )
 }
 
-export async function loadRuntimeConfig(): Promise<RuntimeConfig> {
-  const effectiveSettings = await loadEffectiveSettings()
+export async function loadRuntimeConfig(
+  cwd = process.cwd(),
+): Promise<RuntimeConfig> {
+  const effectiveSettings = await loadEffectiveSettings(cwd)
   const env = {
     ...(effectiveSettings.env ?? {}),
     ...process.env,

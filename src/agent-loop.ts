@@ -208,7 +208,19 @@ export async function runAgentTurn(args: {
       // (triggered via /compact command which calls runAutoCompactPipeline directly)
     }
 
-    const next = await args.model.next(modelMessages)
+    const hasNonEmptySystemMessage = modelMessages.some(message => {
+      if (message.role !== 'system') {
+        return false
+      }
+      return message.content.trim().length > 0
+    })
+    const modelInputMessages = hasNonEmptySystemMessage
+      ? modelMessages
+      : runtime.system.trim().length > 0
+        ? [{ role: 'system' as const, content: runtime.system }, ...modelMessages]
+        : modelMessages
+
+    const next = await args.model.next(modelInputMessages)
 
     if (next.type === 'assistant') {
       const isEmpty = isEmptyAssistantResponse(next.content)

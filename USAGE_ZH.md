@@ -133,6 +133,11 @@ export PATH="$HOME/.local/bin:$PATH"
 minicode
 ```
 
+如果要明确打开其他工作区，可以这样启动：
+```bash
+minicode --cwd /path/to/workspace
+```
+
 本地开发模式：
 
 ```bash
@@ -195,6 +200,7 @@ CLI 参数：
 - `minicode --resume`：启动时打开会话选择器
 - `minicode --resume <id>`：恢复指定会话
 - `minicode --fork <id>`：分叉指定会话并恢复
+- `minicode --cwd <path>` 或 `minicode -C <path>`：把指定目录作为当前工作区打开
 
 会话按工作目录隔离，存储在 `~/.mini-code/projects/`，采用追加写入的 JSONL 格式。退出时会打印 session ID，方便后续恢复。超过 30 天的会话会自动清理。
 

@@ -11,7 +11,8 @@ import {
 } from './config.js'
 
 function hasPathEntry(target: string): boolean {
-  const pathEntries = (process.env.PATH ?? '').split(':')
+  const delimiter = process.platform === 'win32' ? ';' : ':'
+  const pathEntries = (process.env.PATH ?? '').split(delimiter)
   return pathEntries.includes(target)
 }
 
@@ -27,7 +28,7 @@ async function askRequired(
     const answer = (incoming ?? '').trim()
     const value = answer || defaultValue || ''
     if (value) return value
-    console.log('该项不能为空，请重新输入。')
+    console.log('This field cannot be empty. Please try again.')
   }
 }
 
@@ -53,8 +54,8 @@ async function main(): Promise<void> {
     const currentEnv = settings.env ?? {}
 
     console.log('mini-code installer')
-    console.log(`配置会写入 ${MINI_CODE_SETTINGS_PATH}`)
-    console.log('配置保存在独立目录中，不会影响其它本地工具配置。')
+    console.log(`Config will be written to ${MINI_CODE_SETTINGS_PATH}`)
+    console.log('Settings are stored separately and will not overwrite other local tools.')
     console.log('')
 
     const model = await askRequired(
@@ -73,7 +74,7 @@ async function main(): Promise<void> {
     const authToken = tokenInput || savedAuthToken
 
     if (!authToken) {
-      throw new Error('ANTHROPIC_AUTH_TOKEN 不能为空。')
+      throw new Error('ANTHROPIC_AUTH_TOKEN cannot be empty.')
     }
 
     await saveMiniCodeSettings({
@@ -90,30 +91,53 @@ async function main(): Promise<void> {
       ? path.resolve(process.env.MINI_CODE_BIN_DIR)
       : path.join(home, '.local', 'bin')
     const launcherPath = path.join(targetBinDir, 'minicode')
+    const launcherPs1Path = path.join(targetBinDir, 'minicode.ps1')
+    const launcherCmdPath = path.join(targetBinDir, 'minicode.cmd')
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+    const tsxCliPath = path.join(repoRoot, 'node_modules', 'tsx', 'dist', 'cli.mjs')
+    const entryPath = path.join(repoRoot, 'src', 'index.ts')
     const launcherScript = [
       '#!/usr/bin/env bash',
       'set -euo pipefail',
       `exec "${path.join(repoRoot, 'bin', 'minicode')}" "$@"`,
       '',
     ].join('\n')
+    const launcherPs1Script = [
+      `$tsx = '${tsxCliPath.replace(/'/g, "''")}'`,
+      `$entry = '${entryPath.replace(/'/g, "''")}'`,
+      '& node $tsx $entry @args',
+      '',
+    ].join('\n')
+    const launcherCmdScript = [
+      '@echo off',
+      `node "${tsxCliPath}" "${entryPath}" %*`,
+      '',
+    ].join('\r\n')
 
     await mkdir(targetBinDir, { recursive: true })
     await writeFile(launcherPath, launcherScript, { mode: 0o755 })
+    await writeFile(launcherPs1Path, launcherPs1Script, 'utf8')
+    await writeFile(launcherCmdPath, launcherCmdScript, 'utf8')
 
     console.log('')
-    console.log('安装完成。')
-    console.log(`配置文件: ${MINI_CODE_SETTINGS_PATH}`)
-    console.log(`启动命令: ${launcherPath}`)
+    console.log('Install complete.')
+    console.log(`Config file: ${MINI_CODE_SETTINGS_PATH}`)
+    console.log(`POSIX launcher: ${launcherPath}`)
+    console.log(`PowerShell launcher: ${launcherPs1Path}`)
+    console.log(`CMD launcher: ${launcherCmdPath}`)
 
     if (!hasPathEntry(targetBinDir)) {
       console.log('')
-      console.log(`你的 PATH 里还没有 ${targetBinDir}`)
-      console.log(`可以把下面这行加入 ~/.bashrc 或 ~/.zshrc:`)
-      console.log(`export PATH="${targetBinDir}:$PATH"`)
+      console.log(`Your PATH does not yet include ${targetBinDir}`)
+      console.log('Add this line to your shell profile if needed:')
+      if (process.platform === 'win32') {
+        console.log(`$env:PATH = "${targetBinDir};" + $env:PATH`)
+      } else {
+        console.log(`export PATH="${targetBinDir}:$PATH"`)
+      }
     } else {
       console.log('')
-      console.log('现在你可以在任意终端输入 `minicode` 启动。')
+      console.log('You can now run `minicode` from any terminal.')
     }
   } finally {
     rl.close()

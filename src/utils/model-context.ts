@@ -12,8 +12,8 @@ type ModelContextRule = {
 
 const UNKNOWN_MODEL_CONTEXT: ModelContextRule = {
   patterns: [],
-  contextWindow: 128_000,
-  outputReserve: 8_000,
+  contextWindow: 400_000,
+  outputReserve: 40_000,
 }
 
 const MODEL_CONTEXT_RULES: ModelContextRule[] = [
@@ -116,6 +116,11 @@ const MODEL_CONTEXT_RULES: ModelContextRule[] = [
     patterns: ['deepseek-chat'],
     contextWindow: 128_000,
     outputReserve: 4_000,
+  },
+  {
+    patterns: ['deepseek-v4', 'deepseek v4', 'deepseek-v4-pro'],
+    contextWindow: 400_000,
+    outputReserve: 40_000,
   },
 ]
 

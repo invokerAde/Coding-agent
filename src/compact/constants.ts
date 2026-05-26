@@ -1,21 +1,51 @@
-export const THRESHOLDS = {
-  MICROCOMPACT_UTILIZATION: 0.50,
-  AUTOCOMPACT_UTILIZATION: 0.85,
-  BLOCKED_UTILIZATION: 0.95,
+// ── 400k-targeted Context Budget ──
+
+export const CONTEXT_BUDGET = {
+  /** Tokens reserved for model output (thinking + tool results + final answer) */
+  RESERVED_TOKENS: 40_000,
+  /** Safety buffer before triggering auto-compact */
+  BUFFER_TOKENS: 26_000,
+  /** Default context window for unknown models */
+  DEFAULT_CONTEXT_WINDOW: 400_000,
 } as const
 
-export const SNIP_COMPACT_THRESHOLD = 0.70
-export const SNIP_TARGET_USAGE = 0.60
-export const SNIP_MIN_MESSAGES_TO_REMOVE = 6
-export const SNIP_KEEP_RECENT_MESSAGES = 12
-export const SNIP_MIN_TOKENS_TO_FREE = 2_000
+/** effectiveWindow = contextWindow - RESERVED_TOKENS */
+/** autoCompactTrigger = currentTokens > effectiveWindow - BUFFER_TOKENS */
 
-export const CONTEXT_COLLAPSE_UTILIZATION = 0.75
-export const CONTEXT_COLLAPSE_TARGET_USAGE = 0.65
-export const CONTEXT_COLLAPSE_KEEP_RECENT_MESSAGES = 12
-export const CONTEXT_COLLAPSE_MIN_TOKENS_TO_SAVE = 2_000
-export const CONTEXT_COLLAPSE_MAX_SPANS_PER_PASS = 2
-export const CONTEXT_COLLAPSE_MAX_FAILURES = 3
+// ── Pressure Level Thresholds (fraction of effectiveWindow) ──
+
+export const PRESSURE_THRESHOLDS = {
+  /** Below this: normal */
+  ELEVATED: 0.70,
+  /** Below this but above ELEVATED: elevated */
+  CRITICAL: 0.85,
+  /** At or above this: exhausted (blocks new turns) */
+  EXHAUSTED: 0.95,
+} as const
+
+// ── Circuit Breaker ──
+
+export const CIRCUIT_BREAKER = {
+  MAX_FAILURES: 3,
+} as const
+
+// ── PTL Recovery ──
+
+export const PTL_RECOVERY = {
+  MAX_RETRIES: 3,
+  ONION_PEELING_RATIO: 0.20,
+} as const
+
+// ── Dehydration ──
+
+export const DEHYDRATION = {
+  /** Number of full user/assistant round-trips whose tool results are preserved in full */
+  KEEP_RECENT_FULL_ROUNDS: 4,
+  /** Maximum characters for a tool result preview after clearing */
+  CLEARED_PREVIEW_CHARS: 200,
+} as const
+
+// ── Retention (for microcompact and compaction tail) ──
 
 export const RETENTION = {
   KEEP_RECENT_TOOL_RESULTS: 3,
@@ -24,9 +54,8 @@ export const RETENTION = {
   MAX_KEEP_TOKENS: 40_000,
 } as const
 
-export const LIMITS = {
-  MAX_AUTOCOMPACT_FAILURES: 3,
-  SUMMARY_MAX_OUTPUT_TOKENS: 4_096,
-  PTL_MAX_RETRIES: 2,
-  MIN_EFFECTIVE_INPUT_FOR_AUTOCOMPACT: 20_000,
+// ── Summary ──
+
+export const SUMMARY = {
+  MAX_OUTPUT_TOKENS: 4_096,
 } as const

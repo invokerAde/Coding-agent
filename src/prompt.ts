@@ -34,7 +34,6 @@ export function buildDynamicEnvironment(args: {
   const parts: string[] = []
 
   parts.push(`Current cwd: ${args.cwd}`)
-  parts.push(`Current time: ${new Date().toISOString()}`)
   parts.push(`Platform: ${process.platform}`)
 
   if (args.model) {

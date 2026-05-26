@@ -45,9 +45,9 @@ describe('getModelContextWindow', () => {
 
   it('returns default window for unknown model', () => {
     const result = getModelContextWindow('some-unknown-model-v1')
-    assert.equal(result.contextWindow, 128_000)
-    assert.equal(result.outputReserve, 8_000)
-    assert.equal(result.effectiveInput, 120_000)
+    assert.equal(result.contextWindow, 400_000)
+    assert.equal(result.outputReserve, 40_000)
+    assert.equal(result.effectiveInput, 360_000)
   })
 
   it('is case-insensitive', () => {

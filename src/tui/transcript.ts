@@ -150,6 +150,10 @@ function renderTranscriptEntry(entry: TranscriptEntry): string {
     )}`
   }
 
+  if (entry.kind === 'legacy') {
+    return `${RED}${BOLD}legacy${RESET}\n${indentBlock(entry.body)}`
+  }
+
   const status =
     entry.status === 'running'
       ? `${YELLOW}running${RESET}`

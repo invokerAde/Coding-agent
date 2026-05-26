@@ -134,6 +134,11 @@ Run the installed launcher:
 minicode
 ```
 
+Open a different workspace explicitly:
+```bash
+minicode --cwd /path/to/workspace
+```
+
 Run in development mode:
 
 ```bash
@@ -196,6 +201,7 @@ CLI flags:
 - `minicode --resume`: launch with session picker
 - `minicode --resume <id>`: resume a specific session
 - `minicode --fork <id>`: fork a session and resume the fork
+- `minicode --cwd <path>` or `minicode -C <path>`: open that directory as the workspace
 
 Sessions are scoped per working directory and stored in `~/.mini-code/projects/` using append-only JSONL. On exit, MiniCode prints the session ID so you can resume later. Sessions older than 30 days are automatically cleaned up.
 
