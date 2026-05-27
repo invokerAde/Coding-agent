@@ -145,8 +145,30 @@ export async function runAgentTurn(args: {
     turnPlan.push({ kind: 'thinking', message: msg, parentRef: 'anchor' })
   }
 
+  const buildCapabilityState = () => ({
+    residentToolCount: args.tools.compileVisibleTools({
+      activatedCapabilities: new Set(),
+    }).residentTools.length,
+    deferredCapabilityCount: args.tools.getCapabilities().filter(
+      c => c.deferPolicy === 'deferred',
+    ).length,
+    activatedCapabilityIds: args.tools.getCapabilities()
+      .filter(c => args.tools.isActivated(c.id))
+      .map(c => c.id),
+    activatedSkillPrompts: args.tools.getActivatedSkillPrompts(),
+    deferredByKind: args.tools.getCapabilities()
+      .filter(c => c.deferPolicy === 'deferred')
+      .reduce((acc, c) => {
+        acc[c.kind] = (acc[c.kind] ?? 0) + 1
+        return acc
+      }, {} as Record<string, number>),
+  })
+
   const compileCurrent = (): CompiledContextRuntime => {
-    const compiled = compileContextRuntime(sessionMessages, args.compilerDeps)
+    const compiled = compileContextRuntime(sessionMessages, {
+      ...args.compilerDeps,
+      capabilityState: buildCapabilityState(),
+    })
     return { ...compiled, turnId }
   }
 
