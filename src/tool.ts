@@ -272,18 +272,27 @@ export class ToolRegistry {
     const activatedTools: CompiledToolList['activatedTools'] = []
 
     for (const cap of deduped.values()) {
-      if (cap.deferPolicy === 'resident' || context.activatedCapabilities.has(cap.id)) {
+      if (cap.deferPolicy === 'resident') {
         residentTools.push({
           name: cap.name,
           description: cap.description,
           input_schema: cap.inputSchema,
         })
       } else {
+        // Always in shadow (even if activated — for cache stability)
         shadowTools.push({
           name: cap.name,
           description: cap.shadowDescription ?? cap.description,
           input_schema: cap.shadowSchema ?? { type: 'object', properties: {}, additionalProperties: false },
         })
+        // If activated, ALSO append full schema in activatedTools
+        if (context.activatedCapabilities.has(cap.id)) {
+          activatedTools.push({
+            name: cap.name,
+            description: cap.description,
+            input_schema: cap.inputSchema,
+          })
+        }
       }
     }
 
