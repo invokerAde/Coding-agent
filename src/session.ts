@@ -1,6 +1,7 @@
 import {
   appendFile,
   mkdir,
+  open,
   readFile,
   readdir,
   rm,
@@ -377,19 +378,6 @@ type DagIndex = {
 
 // ── DAG Recovery Pipeline Helpers ──
 
-function findCompactBoundary(entries: SessionEntry[]): number {
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const entry = entries[i]!
-    if (
-      entry.entryKind === 'message' &&
-      entry.isCompactBoundary &&
-      entry.parentUuid === null
-    ) {
-      return i
-    }
-  }
-  return 0
-}
 
 const RESUME_TAIL_SCAN_BYTES = 64 * 1024
 
@@ -405,7 +393,7 @@ const RESUME_TAIL_SCAN_BYTES = 64 * 1024
  */
 async function scanResumeBoundary(filePath: string): Promise<{
   foundBoundary: boolean
-  startLineIndex: number
+  startByteOffset: number
   usedFallback: boolean
 }> {
   let stats
@@ -415,49 +403,35 @@ async function scanResumeBoundary(filePath: string): Promise<{
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
       throw err
     }
-    return { foundBoundary: false, startLineIndex: 0, usedFallback: false }
+    return { foundBoundary: false, startByteOffset: 0, usedFallback: false }
   }
 
   if (stats.size === 0) {
-    return { foundBoundary: false, startLineIndex: 0, usedFallback: false }
+    return { foundBoundary: false, startByteOffset: 0, usedFallback: false }
   }
 
   const readSize = Math.min(stats.size, RESUME_TAIL_SCAN_BYTES)
   const byteOffset = Math.max(0, stats.size - readSize)
-  const { open } = await import('node:fs/promises')
   const fd = await open(filePath, 'r')
   const buf = Buffer.alloc(readSize)
   await fd.read(buf, 0, readSize, byteOffset)
   await fd.close()
 
-  const text = buf.toString('utf8')
-  let lines = text.split('\n')
+  const rawText = buf.toString('utf8')
+  let lines = rawText.split('\n')
 
   // If we started reading mid-file, the first line is partial — discard it
   const discardedPartial = byteOffset > 0
+  let searchStart = 0
   if (discardedPartial) {
     lines = lines.slice(1)
+    const firstNewline = rawText.indexOf('\n')
+    searchStart = firstNewline >= 0 ? firstNewline + 1 : 0
   }
 
   const cleanLines = lines.filter(l => l.trim().length > 0)
   if (cleanLines.length === 0) {
-    return { foundBoundary: false, startLineIndex: 0, usedFallback: false }
-  }
-
-  // Count lines before tail window to compute global line indices
-  let linesBeforeWindow = 0
-  if (byteOffset > 0) {
-    // Read bytes before the window to count preceding lines
-    const preBuf = Buffer.alloc(byteOffset)
-    const preFd = await open(filePath, 'r')
-    await preFd.read(preBuf, 0, byteOffset, 0)
-    await preFd.close()
-    const preText = preBuf.toString('utf8')
-    linesBeforeWindow = preText.split('\n').filter(l => l.trim().length > 0).length
-    if (discardedPartial) {
-      // The first partial line in the tail window belongs to the last line
-      // counted in linesBeforeWindow, so we're correctly aligned
-    }
+    return { foundBoundary: false, startByteOffset: 0, usedFallback: false }
   }
 
   // Scan backward from tail for compact boundary
@@ -468,15 +442,18 @@ async function scanResumeBoundary(filePath: string): Promise<{
       (entry as MessageEntry).isCompactBoundary &&
       entry.parentUuid === null
     ) {
+      // Find the byte position of this boundary line in the raw text
+      const lineStartInRaw = rawText.indexOf(cleanLines[i]!, searchStart)
+      const boundaryByteOffset = byteOffset + (lineStartInRaw >= 0 ? lineStartInRaw : 0)
       return {
         foundBoundary: true,
-        startLineIndex: linesBeforeWindow + i,
+        startByteOffset: boundaryByteOffset,
         usedFallback: false,
       }
     }
   }
 
-  // Boundary not in tail window — fallback to full-file read
+  // Boundary not in tail window — fallback to full-file scan
   if (stats.size > readSize) {
     const content = await readFile(filePath, 'utf8')
     const fullLines = content.split('\n').filter(l => l.trim().length > 0)
@@ -488,14 +465,18 @@ async function scanResumeBoundary(filePath: string): Promise<{
         (entry as MessageEntry).isCompactBoundary &&
         entry.parentUuid === null
       ) {
-        return { foundBoundary: true, startLineIndex: i, usedFallback: true }
+        // Calculate byte offset of this line in the full file
+        const linesBefore = fullLines.slice(0, i)
+        const textBefore = linesBefore.join('\n') + (linesBefore.length > 0 ? '\n' : '')
+        const boundaryByteOffset = Buffer.byteLength(textBefore, 'utf8')
+        return { foundBoundary: true, startByteOffset: boundaryByteOffset, usedFallback: true }
       }
     }
-    return { foundBoundary: false, startLineIndex: 0, usedFallback: true }
+    return { foundBoundary: false, startByteOffset: 0, usedFallback: true }
   }
 
   // File fits in tail window, no boundary found
-  return { foundBoundary: false, startLineIndex: 0, usedFallback: false }
+  return { foundBoundary: false, startByteOffset: 0, usedFallback: false }
 }
 
 function buildDagIndex(entries: SessionEntry[], startIndex: number): DagIndex {
@@ -868,7 +849,6 @@ async function scanSessionHead(filePath: string): Promise<{
   try {
     const stats = await stat(filePath)
     const readSize = Math.min(stats.size, HEAD_SCAN_BYTES)
-    const { open } = await import('node:fs/promises')
     const fd = await open(filePath, 'r')
     const buf = Buffer.alloc(readSize)
     await fd.read(buf, 0, readSize, 0)
@@ -928,7 +908,6 @@ async function scanSessionTail(
     const stats = await stat(filePath)
     const readSize = Math.min(stats.size, TAIL_SCAN_BYTES)
     const offset = Math.max(0, stats.size - readSize)
-    const { open } = await import('node:fs/promises')
     const fd = await open(filePath, 'r')
     const buf = Buffer.alloc(readSize)
     await fd.read(buf, 0, readSize, offset)
