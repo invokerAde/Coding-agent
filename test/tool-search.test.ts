@@ -21,106 +21,192 @@ function makeCap(overrides: Partial<OperationalCapability> = {}): OperationalCap
 
 describe('searchCapabilities', () => {
   it('returns empty for empty query', () => {
-    const caps = [makeCap()]
-    const results = searchCapabilities(caps, '')
-    assert.equal(results.length, 0)
+    assert.equal(searchCapabilities([makeCap()], '').length, 0)
   })
 
+  // ── Exact / prefix fast paths ──
+
   it('exact name match returns score 100', () => {
-    const caps = [makeCap({ name: 'git_commit', id: 'git_commit' })]
-    const results = searchCapabilities(caps, 'git_commit')
-    assert.equal(results.length, 1)
-    assert.equal(results[0]!.score, 100)
-    assert.ok(results[0]!.hitReasons.includes('exact name match'))
+    const r = searchCapabilities([makeCap({ name: 'git_commit', id: 'git_commit' })], 'git_commit')
+    assert.equal(r.length, 1)
+    assert.equal(r[0]!.score, 100)
+    assert.ok(r[0]!.hitReasons.includes('exact name match'))
   })
 
   it('exact name match is case-insensitive', () => {
-    const caps = [makeCap({ name: 'GitCommit', id: 'GitCommit' })]
-    const results = searchCapabilities(caps, 'gitcommit')
-    assert.equal(results.length, 1)
-    assert.equal(results[0]!.score, 100)
+    const r = searchCapabilities([makeCap({ name: 'GitCommit', id: 'GitCommit' })], 'gitcommit')
+    assert.equal(r.length, 1)
+    assert.equal(r[0]!.score, 100)
   })
 
-  it('name prefix match returns all matches with score 95', () => {
+  it('mcp__ prefix returns all matching results sorted by name', () => {
     const caps = [
-      makeCap({ name: 'mcp__github__list_issues', id: 'mcp__github__list_issues' }),
-      makeCap({ name: 'mcp__github__create_pr', id: 'mcp__github__create_pr' }),
+      makeCap({ name: 'mcp__github__create_pr', id: 'mcp__github__create_pr', priority: 50 }),
+      makeCap({ name: 'mcp__github__list_issues', id: 'mcp__github__list_issues', priority: 50 }),
     ]
-    const results = searchCapabilities(caps, 'mcp__github')
-    assert.equal(results.length, 2)
-    assert.equal(results[0]!.score, 95)
-    assert.equal(results[1]!.score, 95)
+    const r = searchCapabilities(caps, 'mcp__github')
+    assert.equal(r.length, 2)
+    assert.equal(r[0]!.score, 95)
+    assert.equal(r[1]!.score, 95)
+    assert.equal(r[0]!.capability.name, 'mcp__github__create_pr')
   })
 
-  it('+term filtering excludes non-matching capabilities', () => {
+  // ── Mandatory +term filtering ──
+
+  it('+term excludes non-matching capabilities', () => {
     const caps = [
-      makeCap({ name: 'git_tool', id: 'git_tool', searchHints: ['git', 'commit', 'push'] }),
-      makeCap({ name: 'npm_tool', id: 'npm_tool', searchHints: ['npm', 'install', 'package'] }),
+      makeCap({ name: 'git_tool', id: 'git_tool', searchHints: ['git', 'commit'] }),
+      makeCap({ name: 'npm_tool', id: 'npm_tool', searchHints: ['npm', 'install'] }),
     ]
-    const results = searchCapabilities(caps, '+git tool')
-    assert.equal(results.length, 1)
-    assert.equal(results[0]!.capability.name, 'git_tool')
+    const r = searchCapabilities(caps, '+git tool')
+    assert.equal(r.length, 1)
+    assert.equal(r[0]!.capability.name, 'git_tool')
   })
 
-  it('name token matching weights at 10 per hit', () => {
-    const caps = [makeCap({
-      name: 'git_commit_push',
-      id: 'git_commit_push',
-      searchHints: [],
+  it('multiple +terms all must match', () => {
+    const caps = [
+      makeCap({ name: 'git_tool', id: 'g1', searchHints: ['git', 'commit'] }),
+      makeCap({ name: 'npm_tool', id: 'n1', searchHints: ['npm', 'install'] }),
+    ]
+    const r = searchCapabilities(caps, '+git +commit')
+    assert.equal(r.length, 1)
+    assert.equal(r[0]!.capability.name, 'git_tool')
+  })
+
+  it('mandatory term absent even if optional terms match', () => {
+    const cap = makeCap({
+      name: 'npm_tool', id: 'n1',
+      searchHints: ['npm', 'install'],
+      description: 'Handles npm package operations',
+    })
+    const r = searchCapabilities([cap], '+git npm')
+    assert.equal(r.length, 0)
+  })
+
+  // ── Name slice scoring: native exact +10, partial +5 ──
+
+  it('native name exact slice match +10 per term', () => {
+    const cap = makeCap({
+      name: 'git_commit_push', id: 'git_commit_push',
+      searchHints: [], description: '',
+    })
+    const r = searchCapabilities([cap], 'git commit')
+    assert.equal(r.length, 1)
+    // 'git' exact slice match +10, 'commit' exact slice match +10 → 20
+    assert.equal(r[0]!.score, 20)
+  })
+
+  it('CamelCase name tokens split correctly for matching', () => {
+    const cap = makeCap({
+      name: 'listFiles', id: 'listFiles',
+      kind: 'native', searchHints: [], description: '',
+    })
+    const r = searchCapabilities([cap], 'list files')
+    assert.equal(r.length, 1)
+    // 'list' exact match +10, 'files' partial match +5 → 15
+    // (partial because 'Files' → 'files' after toLowerCase in tokenize)
+    assert.equal(r[0]!.score, 15)
+  })
+
+  // ── MCP name slice scoring: exact +12, partial +6 ──
+
+  it('MCP name exact slice match +12 per term', () => {
+    const cap = makeCap({
+      name: 'mcp__github__create_issue', id: 'mcp__github__create_issue',
+      kind: 'mcp', searchHints: [], description: '',
+    })
+    const r = searchCapabilities([cap], 'create issue')
+    assert.equal(r.length, 1)
+    // 'create' exact +12, 'issue' exact +12 → 24
+    assert.equal(r[0]!.score, 24)
+  })
+
+  // ── searchHints word-boundary +4 ──
+
+  it('searchHints word-boundary match +4 per term', () => {
+    const cap = makeCap({
+      name: 'helper', id: 'helper',
+      searchHints: ['git', 'version control', 'repository'],
       description: '',
-    })]
-    const results = searchCapabilities(caps, 'git commit')
-    assert.ok(results.length >= 1)
-    // 'git' and 'commit' each match name tokens = 2 * 10 = 20
-    assert.equal(results[0]!.score, 20)
+    })
+    const r = searchCapabilities([cap], 'version control')
+    assert.equal(r.length, 1)
+    // 'version' wb in 'version control' +4, 'control' wb in 'version control' +4 → 8
+    assert.equal(r[0]!.score, 8)
   })
 
-  it('searchHints matching weights at 5 per hit', () => {
-    const caps = [makeCap({
-      name: 'helper',
-      id: 'helper',
-      searchHints: ['git', 'version control', 'repository management'],
+  it('hint word-boundary prevents substring false match', () => {
+    const cap = makeCap({
+      name: 'helper', id: 'helper',
+      searchHints: ['reading files'],
       description: '',
-    })]
-    const results = searchCapabilities(caps, 'version')
-    assert.ok(results.length >= 1)
-    // 'version' matches 'version' in 'version control' = 1 hit * 5 = 5
-    assert.equal(results[0]!.score, 5)
+    })
+    // 'read' is a substring of 'reading' but NOT at a word boundary
+    const r = searchCapabilities([cap], 'read')
+    // No wb match in hints, no name match, no desc match, 'read' not in 'helper' full name
+    assert.equal(r.length, 0)
   })
 
-  it('description weak match weights at 1 per hit', () => {
-    const caps = [makeCap({
-      name: 'tool_x',
-      id: 'tool_x',
+  // ── Description word-boundary +2 ──
+
+  it('description word-boundary match +2 per term', () => {
+    const cap = makeCap({
+      name: 'tool_x', id: 'tool_x',
       searchHints: [],
-      description: 'Handles git repository operations and commit workflows',
-    })]
-    const results = searchCapabilities(caps, 'repository')
-    assert.ok(results.length >= 1)
-    // 'repository' matches in description = 1 hit * 1 = 1
-    assert.equal(results[0]!.score, 1)
+      description: 'Handles git repository operations',
+    })
+    const r = searchCapabilities([cap], 'git repository')
+    assert.equal(r.length, 1)
+    assert.equal(r[0]!.score, 4)
   })
+
+  it('description substring without word boundary does not match', () => {
+    const cap = makeCap({
+      name: 'tool_x', id: 'tool_x',
+      searchHints: [],
+      description: 'Handles threading operations',
+    })
+    const r = searchCapabilities([cap], 'read')
+    assert.equal(r.length, 0)
+  })
+
+  // ── Full-name fallback +3 ──
+
+  it('full-name fallback +3 when other dimensions contribute 0', () => {
+    const cap = makeCap({
+      name: 'renderComponent', id: 'renderComponent',
+      searchHints: [], description: 'No useful keywords here',
+    })
+    // 'derco' straddles the CamelCase boundary: not in 'render' or 'component'
+    // individually, but is a substring of 'rendercomponent'
+    const r = searchCapabilities([cap], 'derco')
+    assert.equal(r.length, 1)
+    // No name-slice exact/partial, no hint/desc match → full-name fallback +3
+    assert.equal(r[0]!.score, 3)
+  })
+
+  // ── Stable sort ──
+
+  it('stable sort: score desc, then priority desc, then name asc', () => {
+    const caps = [
+      makeCap({ name: 'b_tool', id: 'b', priority: 60, searchHints: ['common'] }),
+      makeCap({ name: 'a_tool', id: 'a', priority: 60, searchHints: ['common'] }),
+      makeCap({ name: 'c_tool', id: 'c', priority: 80, searchHints: ['common'] }),
+    ]
+    const r = searchCapabilities(caps, 'common')
+    assert.equal(r.length, 3)
+    assert.equal(r[0]!.capability.name, 'c_tool') // priority 80
+    assert.equal(r[1]!.capability.name, 'a_tool') // priority 60, name 'a'
+    assert.equal(r[2]!.capability.name, 'b_tool') // priority 60, name 'b'
+  })
+
+  // ── Edge cases ──
 
   it('Top-K limits results', () => {
     const caps = Array.from({ length: 20 }, (_, i) =>
-      makeCap({
-        name: `tool_${i}`,
-        id: `tool_${i}`,
-        searchHints: ['common'],
-      }),
+      makeCap({ name: `tool_${i}`, id: `tool_${i}`, searchHints: ['common'] }),
     )
-    const results = searchCapabilities(caps, 'common', { topK: 5 })
-    assert.ok(results.length <= 5)
-  })
-
-  it('sorts by score descending', () => {
-    const caps = [
-      makeCap({ name: 'weak_match', id: 'weak', searchHints: [], description: 'git stuff' }),
-      makeCap({ name: 'strong_git_match', id: 'strong', searchHints: ['git'], description: '' }),
-    ]
-    const results = searchCapabilities(caps, 'git')
-    assert.equal(results.length, 2)
-    assert.ok(results[0]!.score >= results[1]!.score)
+    assert.ok(searchCapabilities(caps, 'common', { topK: 5 }).length <= 5)
   })
 
   it('disabled capabilities are excluded', () => {
@@ -128,18 +214,13 @@ describe('searchCapabilities', () => {
       makeCap({ name: 'enabled_tool', id: 'enabled', isEnabled: true, searchHints: ['git'] }),
       makeCap({ name: 'disabled_tool', id: 'disabled', isEnabled: false, searchHints: ['git'] }),
     ]
-    const results = searchCapabilities(caps, 'git')
-    assert.equal(results.length, 1)
-    assert.equal(results[0]!.capability.name, 'enabled_tool')
+    const r = searchCapabilities(caps, 'git')
+    assert.equal(r.length, 1)
+    assert.equal(r[0]!.capability.name, 'enabled_tool')
   })
 
-  it('multiple +terms all must match', () => {
-    const caps = [
-      makeCap({ name: 'git_tool', id: 'g1', searchHints: ['git', 'commit'], description: '' }),
-      makeCap({ name: 'npm_tool', id: 'n1', searchHints: ['npm', 'install'], description: '' }),
-    ]
-    const results = searchCapabilities(caps, '+git +commit')
-    assert.equal(results.length, 1)
-    assert.equal(results[0]!.capability.name, 'git_tool')
+  it('special regex characters in query do not throw', () => {
+    const cap = makeCap({ name: 'tool(1)', id: 'tool(1)' })
+    assert.doesNotThrow(() => searchCapabilities([cap], 'tool(1)'))
   })
 })

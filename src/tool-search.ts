@@ -25,10 +25,9 @@ const STOP_WORDS = new Set([
 ])
 
 function tokenize(text: string): string[] {
-  // Lowercase first, then split on CamelCase boundaries, separators, and whitespace
-  const lower = text.toLowerCase()
-  // Insert spaces before CamelCase transitions: "listFiles" → "list files"
-  const withCamelSpaces = lower.replace(/([a-z])([A-Z])/g, '$1 $2')
+  // Split CamelCase BEFORE lowercasing: "listFiles" → "list Files"
+  const withCamelSpaces = text.replace(/([a-z])([A-Z])/g, '$1 $2')
+  const lower = withCamelSpaces.toLowerCase()
   // Split on common separators: _, -, ., whitespace
   return withCamelSpaces
     .replace(/[^a-z0-9_\-+.\s]/g, ' ')
