@@ -1,4 +1,5 @@
 import process from 'node:process'
+import type { ContextPressureLevel } from './types.js'
 import type { McpServerSummary } from './mcp.js'
 import type { SkillSummary } from './skills.js'
 
@@ -61,7 +62,9 @@ export function buildDynamicEnvironment(args: {
     deferredCapabilityCount: number
     activatedCapabilityIds: string[]
     activatedSkillPrompts: string[]
+    deferredByKind?: Record<string, number>
   }
+  pressureLevel?: ContextPressureLevel
 }): string {
   const parts: string[] = []
 
@@ -76,17 +79,46 @@ export function buildDynamicEnvironment(args: {
     parts.push(`Permission context:\n${args.permissionSummary.join('\n')}`)
   }
 
-  // Capability governance state
+  // Capability governance state with budget tiering
   if (args.capabilityState) {
     const cs = args.capabilityState
-    parts.push([
-      '## Capability Governance',
-      `Resident tools: ${cs.residentToolCount}`,
-      `Deferred capabilities: ${cs.deferredCapabilityCount}`,
-      cs.activatedCapabilityIds.length > 0
-        ? `Activated: ${cs.activatedCapabilityIds.join(', ')}`
-        : 'Activated: none',
-    ].join('\n'))
+    const pressure = args.pressureLevel ?? 'normal'
+
+    if (pressure === 'critical' || pressure === 'exhausted') {
+      // Critical: only counts + registry_search instruction
+      parts.push([
+        '## Capability Governance',
+        `Resident tools: ${cs.residentToolCount}`,
+        `Deferred capabilities: ${cs.deferredCapabilityCount} total (use registry_search to discover and activate)`,
+        cs.activatedCapabilityIds.length > 0
+          ? `Activated: ${cs.activatedCapabilityIds.join(', ')}`
+          : 'Activated: none',
+      ].join('\n'))
+    } else if (pressure === 'elevated') {
+      // Elevated: category counts only
+      const byKind = cs.deferredByKind ?? {}
+      const kindSummary = Object.entries(byKind)
+        .map(([k, v]) => `${k}:${v}`)
+        .join(', ')
+      parts.push([
+        '## Capability Governance',
+        `Resident tools: ${cs.residentToolCount}`,
+        `Deferred capabilities: ${cs.deferredCapabilityCount} total (${kindSummary})`,
+        cs.activatedCapabilityIds.length > 0
+          ? `Activated: ${cs.activatedCapabilityIds.length} capabilities`
+          : 'Activated: none',
+      ].join('\n'))
+    } else {
+      // Normal: full display
+      parts.push([
+        '## Capability Governance',
+        `Resident tools: ${cs.residentToolCount}`,
+        `Deferred capabilities: ${cs.deferredCapabilityCount}`,
+        cs.activatedCapabilityIds.length > 0
+          ? `Activated: ${cs.activatedCapabilityIds.join(', ')}`
+          : 'Activated: none',
+      ].join('\n'))
+    }
   }
 
   // MCP server status (compact)
@@ -139,7 +171,9 @@ export async function buildSystemPrompt(
       deferredCapabilityCount: number
       activatedCapabilityIds: string[]
       activatedSkillPrompts: string[]
+      deferredByKind?: Record<string, number>
     }
+    pressureLevel?: ContextPressureLevel
   },
 ): Promise<string> {
   const l1 = buildStaticLedger()
@@ -150,6 +184,7 @@ export async function buildSystemPrompt(
     mcpServers: extras?.mcpServers ?? [],
     model: extras?.model,
     capabilityState: extras?.capabilityState,
+    pressureLevel: extras?.pressureLevel,
   })
   return l1 + '\n\n' + l2
 }

@@ -1,4 +1,4 @@
-import type { ChatMessage, CompiledContextRuntime, ContextSection } from './types.js'
+import type { ChatMessage, CompiledContextRuntime, ContextPressureLevel, ContextSection } from './types.js'
 import type { McpServerSummary } from './mcp.js'
 import type { SkillSummary } from './skills.js'
 import type { EphemeralKnowledgeBlock } from './memory.js'
@@ -13,6 +13,14 @@ export type CompilerDeps = {
   mcpServers: McpServerSummary[]
   model?: string
   ephemeralKnowledge: EphemeralKnowledgeBlock[]
+  capabilityState?: {
+    residentToolCount: number
+    deferredCapabilityCount: number
+    activatedCapabilityIds: string[]
+    activatedSkillPrompts: string[]
+    deferredByKind?: Record<string, number>
+  }
+  pressureLevel?: ContextPressureLevel
 }
 
 function buildLayer3Messages(blocks: EphemeralKnowledgeBlock[]): ChatMessage[] {
@@ -75,6 +83,8 @@ export function compileContextRuntime(
     skills: deps.skills,
     mcpServers: deps.mcpServers,
     model: deps.model,
+    capabilityState: deps.capabilityState,
+    pressureLevel: deps.pressureLevel,
   })
 
   const system = l1 + '\n\n' + l2
