@@ -13,6 +13,7 @@ import { MINI_CODE_PROJECTS_DIR } from './config.js'
 import type {
   ChatMessage,
   CircuitBreakerState,
+  ForkRootMeta,
   MessageEntryRole,
   MessageEntry,
   MetaType,
@@ -652,6 +653,17 @@ export async function loadSession(
     if (allEntries.length === 0) return { ok: false, reason: 'empty' }
 
     const index = buildDagIndex(allEntries, boundaryIndex)
+
+    // Check if this is a fork session — if so, load ancestor context from source
+    let ancestorMessages: ChatMessage[] = []
+    const forkStateMeta = index.latestMetaByType.get('session_state')
+    const isForkSession = forkStateMeta?.payload.forkSourceSessionId != null
+
+    if (isForkSession) {
+      const forkResult = await loadForkAncestors(cwd, index)
+      ancestorMessages = forkResult.ancestorMessages
+    }
+
     const { tipUuid, midTurnContinuation } = findActiveTip(index)
     const trunk = traceTrunk(index, tipUuid)
     const stitched = stitchSiblings(trunk, index)
@@ -676,13 +688,16 @@ export async function loadSession(
       } as ChatMessage)
     }
 
-    if (messages.length === 0) return { ok: false, reason: 'empty' }
+    // Prepend fork ancestor messages before current session messages
+    const allMessages = [...ancestorMessages, ...messages]
+
+    if (allMessages.length === 0) return { ok: false, reason: 'empty' }
 
     const circuitBreakerState = recoverCircuitBreakerStateFromMeta(index)
 
     return {
       ok: true,
-      messages,
+      messages: allMessages,
       tipUuid,
       latestMetadata: extractLatestMetadata(index),
       circuitBreakerState,
@@ -896,6 +911,7 @@ export async function forkSession(
   cwd: string,
   sessionId: string,
 ): Promise<string | null> {
+  // Verify source session exists and is loadable
   const loaded = await loadSession(cwd, sessionId)
   if (!loaded.ok || loaded.messages.length === 0) return null
 
@@ -904,7 +920,8 @@ export async function forkSession(
   const filePath = sessionFilePath(cwd, newId)
   await mkdir(dir, { recursive: true })
 
-  // Fork metadata entry — records the fork source tip
+  // Write fork root metadata as the ONLY structural entry in the new file.
+  // No message copying — resume will trace back to source session.
   const forkMetaEntry: MetadataEntry = {
     entryKind: 'meta',
     uuid: generateEntryUuid(),
@@ -916,37 +933,12 @@ export async function forkSession(
     payload: {
       forkSourceSessionId: sessionId,
       forkSourceTipUuid: loaded.tipUuid,
+      rootLogicalParentUuid: loaded.tipUuid,
       forkTimestamp: new Date().toISOString(),
     },
   }
 
-  // Message entries — copy all loaded messages into new DAG file
-  const lines: string[] = [serializeEntry(forkMetaEntry)]
-  let prevUuid: string | null = forkMetaEntry.uuid
-
-  for (const msg of loaded.messages) {
-    const role: MessageEntryRole =
-      msg.role === 'user' ? 'user' :
-      msg.role === 'assistant' ? 'assistant' :
-      msg.role === 'assistant_tool_call' ? 'tool_call' :
-      msg.role === 'tool_result' ? 'tool_result' :
-      msg.role === 'assistant_progress' ? 'progress' :
-      msg.role === 'assistant_thinking' ? 'thinking' :
-      'user'
-
-    const entry = createMessageEntry({
-      sessionId: newId,
-      cwd,
-      parentUuid: prevUuid,
-      turnId: generateTurnId(),
-      role,
-      message: msg,
-    })
-    lines.push(serializeEntry(entry))
-    prevUuid = entry.uuid
-  }
-
-  await appendFile(filePath, lines.join('\n') + '\n', 'utf8')
+  await appendFile(filePath, serializeEntry(forkMetaEntry) + '\n', 'utf8')
 
   // Auto-name the fork
   const sourceTitle = loaded.latestMetadata.title ?? 'session'
@@ -963,12 +955,49 @@ export async function forkSession(
   const forkTitle = `${sourceTitle}_fork${nextNum}`
 
   await appendMetadataEntry(cwd, newId, {
-    parentUuid: prevUuid,
+    parentUuid: forkMetaEntry.uuid,
     metaType: 'title',
     payload: { title: forkTitle },
   })
 
   return newId
+}
+
+/**
+ * For a fork session, trace back to the source session to rebuild shared ancestor context.
+ */
+async function loadForkAncestors(
+  cwd: string,
+  forkIndex: DagIndex,
+): Promise<{ ancestorMessages: ChatMessage[]; forkRootMeta: ForkRootMeta | null }> {
+  // Find fork root metadata
+  const forkStateMeta = forkIndex.latestMetaByType.get('session_state')
+  if (!forkStateMeta) return { ancestorMessages: [], forkRootMeta: null }
+
+  const payload = forkStateMeta.payload
+  const forkSourceSessionId = payload.forkSourceSessionId as string | undefined
+  const forkSourceTipUuid = payload.forkSourceTipUuid as string | undefined
+
+  if (!forkSourceSessionId || !forkSourceTipUuid) {
+    return { ancestorMessages: [], forkRootMeta: null }
+  }
+
+  const rootMeta: ForkRootMeta = {
+    forkSourceSessionId,
+    forkSourceTipUuid,
+    rootLogicalParentUuid: (payload.rootLogicalParentUuid as string) ?? null,
+    forkTimestamp: (payload.forkTimestamp as string) ?? '',
+  }
+
+  // Load the source session to get shared ancestor messages
+  try {
+    const sourceLoaded = await loadSession(cwd, forkSourceSessionId)
+    if (!sourceLoaded.ok) return { ancestorMessages: [], forkRootMeta: rootMeta }
+
+    return { ancestorMessages: sourceLoaded.messages, forkRootMeta: rootMeta }
+  } catch {
+    return { ancestorMessages: [], forkRootMeta: rootMeta }
+  }
 }
 
 export async function cleanupExpiredSessions(
