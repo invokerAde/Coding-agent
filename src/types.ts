@@ -128,6 +128,9 @@ export type DagSessionState = {
       latestTip?: string
       lastActiveTurn?: string
       breaker?: CircuitBreakerState
+      forkSourceSessionId?: string
+      forkSourceTipUuid?: string
+      rootLogicalParentUuid?: string
     }
   }
 }
@@ -142,6 +145,8 @@ export type DagResumeResult = {
     trunkLength: number
     stitchedSiblings: number
     midTurnContinuation: boolean
+    wasTruncated?: boolean
+    healedHops?: number
   }
 }
 
@@ -341,5 +346,13 @@ export type ForkRootMeta = {
   forkSourceTipUuid: string
   rootLogicalParentUuid: string | null
   forkTimestamp: string
+}
+
+/** Structured return from forkSession() */
+export type ForkResult = {
+  sessionId: string
+  forkSourceSessionId: string
+  forkSourceTipUuid: string
+  rootLogicalParentUuid: string | null
 }
 
