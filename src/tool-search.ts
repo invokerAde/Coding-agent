@@ -32,10 +32,6 @@ function tokenize(text: string): string[] {
     .filter(t => t.length > 0 && !STOP_WORDS.has(t))
 }
 
-function escapeRegex(str: string): string {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
 /**
  * Search capabilities by query string.
  *
@@ -71,8 +67,8 @@ export function searchCapabilities(
     }
   }
 
-  const queryTokens = [...mandatoryTerms, ...optionalTerms]
-  if (queryTokens.length === 0) return []
+  const scoringTerms = optionalTerms.length > 0 ? optionalTerms : mandatoryTerms
+  if (mandatoryTerms.length === 0 && optionalTerms.length === 0) return []
 
   // Fast path: exact name match
   const queryLower = rawQuery.toLowerCase()
@@ -91,15 +87,19 @@ export function searchCapabilities(
   }
 
   // Fast path: exact prefix match (e.g., "mcp__github" matches mcp tools)
+  const prefixMatches: SearchResult[] = []
   for (const cap of capabilities) {
     if (!cap.isEnabled) continue
     if (cap.name.toLowerCase().startsWith(queryLower)) {
-      return [{
+      prefixMatches.push({
         capability: cap,
         score: 95,
         hitReasons: ['name prefix match'],
-      }]
+      })
     }
+  }
+  if (prefixMatches.length > 0) {
+    return prefixMatches.sort((a, b) => a.capability.name.localeCompare(b.capability.name))
   }
 
   const results: SearchResult[] = []
@@ -127,7 +127,7 @@ export function searchCapabilities(
     // Name token matching (weight: 10)
     const nameTokens = tokenize(cap.name)
     let nameHits = 0
-    for (const qt of queryTokens) {
+    for (const qt of scoringTerms) {
       for (const nt of nameTokens) {
         if (nt.includes(qt) || qt.includes(nt)) {
           nameHits += 1
@@ -141,7 +141,7 @@ export function searchCapabilities(
 
     // Search hints matching (weight: 5)
     let hintHits = 0
-    for (const qt of queryTokens) {
+    for (const qt of scoringTerms) {
       for (const hint of cap.searchHints) {
         const hintTokens = tokenize(hint)
         for (const ht of hintTokens) {
@@ -159,7 +159,7 @@ export function searchCapabilities(
     // Description weak match (weight: 1)
     let descHits = 0
     const descTokens = tokenize(cap.description)
-    for (const qt of queryTokens) {
+    for (const qt of scoringTerms) {
       for (const dt of descTokens) {
         if (dt.includes(qt) || qt.includes(dt)) {
           descHits += 1
