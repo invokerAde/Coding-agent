@@ -13,6 +13,7 @@ import { MINI_CODE_PROJECTS_DIR } from './config.js'
 import type {
   ChatMessage,
   CircuitBreakerState,
+  EnvStatePayload,
   ForkRootMeta,
   MessageEntryRole,
   MessageEntry,
@@ -248,6 +249,7 @@ export async function appendCompactionEntries(
     parentUuid: preCompactTipUuid,
     metaType: 'summary',
     payload: {
+      text: result.summary.content,
       trigger: result.trigger,
       preTokens: result.tokensBefore,
       postTokens: result.tokensAfter,
@@ -905,6 +907,63 @@ export async function renameSession(
     payload: { title: newTitle },
   })
   return true
+}
+
+/**
+ * Re-append session metadata to EOF as an atomic snapshot.
+ * Called after: rename, compact, resume, before exit, periodic checkpoint.
+ *
+ * Writes a session_state meta entry with the latest complete state,
+ * plus env_state if provided.
+ */
+export async function reAppendSessionMetadata(
+  cwd: string,
+  sessionId: string,
+  state: {
+    latestTip: string | null
+    lastActiveTurn: string
+    breaker?: CircuitBreakerState
+    forkSourceInfo?: { sessionId: string; tipUuid: string } | null
+    envState?: EnvStatePayload
+  },
+): Promise<void> {
+  const filePath = sessionFilePath(cwd, sessionId)
+
+  // Verify file exists
+  try {
+    await stat(filePath)
+  } catch {
+    return // Don't create a file just for metadata
+  }
+
+  const sessionStatePayload: Record<string, unknown> = {
+    latestTip: state.latestTip ?? undefined,
+    lastActiveTurn: state.lastActiveTurn,
+  }
+
+  if (state.breaker) {
+    sessionStatePayload['breaker'] = state.breaker
+  }
+  if (state.forkSourceInfo) {
+    sessionStatePayload['forkSourceSessionId'] = state.forkSourceInfo.sessionId
+    sessionStatePayload['forkSourceTipUuid'] = state.forkSourceInfo.tipUuid
+  }
+
+  // Write session_state
+  await appendMetadataEntry(cwd, sessionId, {
+    parentUuid: null,
+    metaType: 'session_state',
+    payload: sessionStatePayload,
+  })
+
+  // Write env_state if provided
+  if (state.envState) {
+    await appendMetadataEntry(cwd, sessionId, {
+      parentUuid: null,
+      metaType: 'env_state',
+      payload: state.envState as Record<string, unknown>,
+    })
+  }
 }
 
 export async function forkSession(
