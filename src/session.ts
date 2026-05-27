@@ -10,8 +10,86 @@ import {
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { MINI_CODE_PROJECTS_DIR } from './config.js'
-import type { ChatMessage, CircuitBreakerState } from './types.js'
+import type {
+  ChatMessage,
+  CircuitBreakerState,
+  MessageEntryRole,
+  MessageEntry,
+  MetaType,
+  MetadataEntry,
+  SessionEntry,
+  DagSessionState,
+  DagResumeResult,
+} from './types.js'
 import type { AutoCompactPipelineResult } from './compact/auto-compact-pipeline.js'
+
+// ── DAG Session Persistence Utilities ──
+
+export function generateTurnId(): string {
+  return randomUUID()
+}
+
+export function generateEntryUuid(): string {
+  return randomUUID()
+}
+
+export function createMessageEntry(params: {
+  sessionId: string
+  cwd: string
+  parentUuid: string | null
+  turnId: string
+  role: MessageEntryRole
+  message: ChatMessage
+  logicalParentUuid?: string | null
+  isCompactBoundary?: boolean
+}): MessageEntry {
+  return {
+    entryKind: 'message',
+    uuid: generateEntryUuid(),
+    sessionId: params.sessionId,
+    cwd: params.cwd,
+    timestamp: new Date().toISOString(),
+    parentUuid: params.parentUuid,
+    logicalParentUuid: params.logicalParentUuid ?? null,
+    turnId: params.turnId,
+    role: params.role,
+    message: params.message,
+    isCompactBoundary: params.isCompactBoundary,
+  }
+}
+
+export function createMetadataEntry(params: {
+  sessionId: string
+  cwd: string
+  parentUuid: string | null
+  metaType: MetaType
+  payload: Record<string, unknown>
+}): MetadataEntry {
+  return {
+    entryKind: 'meta',
+    uuid: generateEntryUuid(),
+    sessionId: params.sessionId,
+    cwd: params.cwd,
+    timestamp: new Date().toISOString(),
+    parentUuid: params.parentUuid,
+    metaType: params.metaType,
+    payload: params.payload,
+  }
+}
+
+export function serializeEntry(entry: SessionEntry): string {
+  return JSON.stringify(entry)
+}
+
+export function parseEntry(line: string): SessionEntry | null {
+  try {
+    const parsed = JSON.parse(line) as SessionEntry
+    if (!parsed.entryKind || !parsed.uuid || !parsed.sessionId) return null
+    return parsed
+  } catch {
+    return null
+  }
+}
 
 const MAX_TITLE_LENGTH = 60
 
