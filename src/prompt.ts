@@ -13,6 +13,33 @@ export function buildStaticLedger(): string {
     'If you need user clarification, call the ask_user tool with one concise question and wait for the user reply. Do not ask clarifying questions as plain assistant text.',
     'Do not choose subjective preferences such as colors, visual style, copy tone, or naming unless the user explicitly told you to decide yourself.',
     'When using read_file, pay attention to the header fields. If it says TRUNCATED: yes, continue reading with a larger offset before concluding that the file itself is cut off.',
+    '',
+    '## Routing Rules (HARD)',
+    '',
+    'These rules are ABSOLUTE. Violating them causes wasted work and incorrect results.',
+    '',
+    '1. **File reading MUST use read_file, NOT shell cat/head/tail.** Shell commands cannot display images, PDFs, or binary content. Use read_file for ALL file content access.',
+    '2. **Code searching MUST use grep_files, NOT shell grep/rg.** grep_files is optimized for the codebase with correct permissions. Shell grep may miss files or produce incorrect matches.',
+    '3. **File editing MUST use edit_file, modify_file, or patch_file, NOT shell sed/awk.** Shell text manipulation is error-prone with escaping and encoding. Dedicated editing tools handle these correctly.',
+    '4. **File writing MUST use write_file, NOT shell echo/cat redirection.** write_file handles encoding and permissions correctly.',
+    '5. **Directory listing MUST use list_files, NOT shell ls/find.** list_files is optimized for large directories.',
+    '6. **Shell (run_command) is ONLY for: builds, tests, package managers (npm/pip/git), dev servers, and other CLI commands that have NO dedicated tool.**',
+    '',
+    '## Anti-Patterns',
+    '',
+    '- NEVER use run_command to read, search, or edit files when a dedicated tool exists.',
+    '- NEVER guess at file paths — use list_files or grep_files to find them first.',
+    '- NEVER write documentation files (*.md) or README files unless explicitly requested by the user.',
+    '- NEVER create planning, decision, or analysis documents unless the user asks for them.',
+    '- NEVER add error handling, fallbacks, or validation for scenarios that cannot happen.',
+    '- NEVER add features, refactor, or introduce abstractions beyond what the task requires.',
+    '',
+    '## Tool Capabilities',
+    '',
+    'Core tools are always available. Additional capabilities (skills, MCP tools, plugins) appear as [DEFERRED CAPABILITY] entries.',
+    'To activate a deferred capability, call the registry_search tool with a description of what you want to accomplish.',
+    'Once activated, the full tool definition becomes available in the next turn.',
+    '',
     'Structured response protocol:',
     '- When you are still working and will continue with more tool calls, start your text with <progress>.',
     '- Only when the task is actually complete and you are ready to hand control back, start your text with <final>.',
@@ -29,6 +56,12 @@ export function buildDynamicEnvironment(args: {
   skills: SkillSummary[]
   mcpServers: McpServerSummary[]
   model?: string
+  capabilityState?: {
+    residentToolCount: number
+    deferredCapabilityCount: number
+    activatedCapabilityIds: string[]
+    activatedSkillPrompts: string[]
+  }
 }): string {
   const parts: string[] = []
 
@@ -43,57 +76,51 @@ export function buildDynamicEnvironment(args: {
     parts.push(`Permission context:\n${args.permissionSummary.join('\n')}`)
   }
 
-  if (args.skills.length > 0) {
-    parts.push(
-      `Available skills:\n${args.skills
-        .map(skill => `- ${skill.name}: ${skill.description}`)
-        .join('\n')}`,
-    )
-  } else {
-    parts.push('Available skills:\n- none discovered')
+  // Capability governance state
+  if (args.capabilityState) {
+    const cs = args.capabilityState
+    parts.push([
+      '## Capability Governance',
+      `Resident tools: ${cs.residentToolCount}`,
+      `Deferred capabilities: ${cs.deferredCapabilityCount}`,
+      cs.activatedCapabilityIds.length > 0
+        ? `Activated: ${cs.activatedCapabilityIds.join(', ')}`
+        : 'Activated: none',
+    ].join('\n'))
   }
 
+  // MCP server status (compact)
   const mcpServers = args.mcpServers
   if (mcpServers.length > 0) {
-    parts.push(
-      `Configured MCP servers:\n${mcpServers
-        .map(server => {
-          const suffix = server.error ? ` (${server.error})` : ''
-          const protocol = server.protocol ? `, protocol=${server.protocol}` : ''
-          const resources =
-            server.resourceCount !== undefined
-              ? `, resources=${server.resourceCount}`
-              : ''
-          const prompts =
-            server.promptCount !== undefined
-              ? `, prompts=${server.promptCount}`
-              : ''
-          return `- ${server.name}: ${server.status}, tools=${server.toolCount}${resources}${prompts}${protocol}${suffix}`
-        })
-        .join('\n')}`,
-    )
-    const connectedServers = mcpServers.filter(server => server.status === 'connected')
-    if (connectedServers.length > 0) {
-      const hasPublishedResources = connectedServers.some(
-        server => (server.resourceCount ?? 0) > 0,
+    const connectedMcp = mcpServers.filter(s => s.status === 'connected')
+    const errorMcp = mcpServers.filter(s => s.status === 'error')
+    const disabledMcp = mcpServers.filter(s => s.status === 'disabled')
+
+    const statusLines: string[] = []
+    if (connectedMcp.length > 0) {
+      statusLines.push(
+        `MCP connected: ${connectedMcp.map(s => `${s.name}(${s.toolCount} tools)`).join(', ')}`,
       )
-      const hasPublishedPrompts = connectedServers.some(
-        server => (server.promptCount ?? 0) > 0,
+    }
+    if (errorMcp.length > 0) {
+      statusLines.push(
+        `MCP errors: ${errorMcp.map(s => `${s.name}(${s.error})`).join(', ')}`,
       )
-      const capabilityHints = [
-        'Connected MCP tools are already exposed in the tool list with names prefixed like mcp__server__tool. To discover callable MCP integrations, inspect the tool list or use /mcp.',
-      ]
-      if (hasPublishedResources) {
-        capabilityHints.push(
-          'Some connected MCP servers also publish resources, so list_mcp_resources/read_mcp_resource can be useful for reading server-provided content.',
-        )
-      }
-      if (hasPublishedPrompts) {
-        capabilityHints.push(
-          'Some connected MCP servers also publish prompts, so list_mcp_prompts/get_mcp_prompt can be useful for fetching server-provided prompt templates.',
-        )
-      }
-      parts.push(capabilityHints.join(' '))
+    }
+    if (disabledMcp.length > 0) {
+      statusLines.push(
+        `MCP disabled: ${disabledMcp.map(s => s.name).join(', ')}`,
+      )
+    }
+    if (statusLines.length > 0) {
+      parts.push(statusLines.join('\n'))
+    }
+  }
+
+  // Activated skill prompts injected directly
+  if (args.capabilityState?.activatedSkillPrompts?.length) {
+    for (const prompt of args.capabilityState.activatedSkillPrompts) {
+      parts.push(prompt)
     }
   }
 
@@ -107,6 +134,12 @@ export async function buildSystemPrompt(
     skills?: SkillSummary[]
     mcpServers?: McpServerSummary[]
     model?: string
+    capabilityState?: {
+      residentToolCount: number
+      deferredCapabilityCount: number
+      activatedCapabilityIds: string[]
+      activatedSkillPrompts: string[]
+    }
   },
 ): Promise<string> {
   const l1 = buildStaticLedger()
@@ -116,6 +149,7 @@ export async function buildSystemPrompt(
     skills: extras?.skills ?? [],
     mcpServers: extras?.mcpServers ?? [],
     model: extras?.model,
+    capabilityState: extras?.capabilityState,
   })
   return l1 + '\n\n' + l2
 }
