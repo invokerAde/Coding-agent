@@ -247,6 +247,16 @@ export class ToolRegistry {
   // ── Core: Compile visible tools for API request ──
 
   compileVisibleTools(context: CapabilityVisibilityContext): CompiledToolList {
+    // 0. Backward compat: if no capabilities registered, fall back to toolsStore
+    if (this.capabilities.length === 0 && this.toolsStore.length > 0) {
+      const residentTools: CompiledToolList['residentTools'] = this.toolsStore.map(t => ({
+        name: t.name,
+        description: t.description,
+        input_schema: t.inputSchema,
+      }))
+      return { residentTools, shadowTools: [], activatedTools: [] }
+    }
+
     // 1. Filter by enabled, permissions, feature flags
     const eligible = this.capabilities.filter(cap => {
       if (!cap.isEnabled) return false
