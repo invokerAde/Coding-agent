@@ -14,11 +14,12 @@ import {
   loadTranscript,
   generateTurnId,
   serializeEntry,
+  reAppendSessionMetadata,
 } from '../src/session.js'
 import type { ChatMessage, SessionEntry, MessageEntry, CircuitBreakerState } from '../src/types.js'
 import { MINI_CODE_PROJECTS_DIR } from '../src/config.js'
 import path from 'node:path'
-import { mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, rm, writeFile, readFile } from 'node:fs/promises'
 import type { AutoCompactPipelineResult } from '../src/compact/auto-compact-pipeline.js'
 
 const TEST_CWD = '/test/project/dag-test'
@@ -1146,5 +1147,331 @@ describe('DAG metadata consistency', () => {
     assert.ok(sessionState, 'sessionState should be present')
     assert.equal(sessionState!.latestTip, tip)
     assert.equal(sessionState!.forkSourceSessionId, 'source-session-123')
+  })
+})
+
+// ─────────────────────────────────────────────────────────────
+// Test 12: DAG awaitUser assistant anchors correctly
+// ─────────────────────────────────────────────────────────────
+
+describe('DAG awaitUser persistence', () => {
+  it('awaitUser assistant becomes anchor when first in turn', async () => {
+    // This simulates what happens when runAgentTurn hits awaitUser.
+    // The assistant question should be persisted with parentRef: 'lastUserMessage'
+    // and isAnchor: true (so turnPlan execution links it to the user message).
+    //
+    // We verify this indirectly: write a user message, then manually write
+    // an assistant entry that represents the awaitUser question, hanging from
+    // the user message. Then verify loadSession sees it.
+    const sessionId = uid()
+    const turnId = generateTurnId()
+
+    const userUuid = await appendMessageEntry(TEST_CWD, sessionId, {
+      parentUuid: null,
+      turnId,
+      role: 'user',
+      message: makeUserMsg('Ask something that needs user input'),
+    })
+
+    const questionUuid = await appendMessageEntry(TEST_CWD, sessionId, {
+      parentUuid: userUuid,
+      turnId,
+      role: 'assistant',
+      message: makeAssistantMsg('What file should I read?'),
+    })
+
+    const result = await loadSession(TEST_CWD, sessionId)
+    assert.equal(result.ok, true)
+    if (!result.ok) throw new Error('unreachable')
+
+    const assistantMsgs = result.messages.filter(
+      m => m.role === 'assistant',
+    )
+    assert.equal(assistantMsgs.length, 1)
+    assert.equal(
+      (assistantMsgs[0] as { content?: string }).content,
+      'What file should I read?',
+    )
+  })
+})
+
+// ─────────────────────────────────────────────────────────────
+// Test 13: DAG fork tip UUID tests
+// ─────────────────────────────────────────────────────────────
+
+describe('DAG fork tip UUID behavior', () => {
+  it('fork session tip equals forkSourceTipUuid when fork has no local messages', async () => {
+    const sourceId = uid()
+    const turnId = generateTurnId()
+
+    // Write messages to source
+    let tip: string | null = null
+    tip = await appendMessageEntry(TEST_CWD, sourceId, {
+      parentUuid: tip, turnId,
+      role: 'user', message: makeUserMsg('Source content'),
+    })
+
+    const forkResult = await forkSession(TEST_CWD, sourceId)
+    assert.ok(forkResult, 'forkSession should return ForkResult')
+
+    // Load the fork — should have tip == forkSourceTipUuid (since no local msgs)
+    const forkLoaded = await loadSession(TEST_CWD, forkResult.sessionId)
+    assert.equal(forkLoaded.ok, true)
+    if (!forkLoaded.ok) throw new Error('unreachable')
+
+    assert.equal(
+      forkLoaded.tipUuid,
+      forkResult.forkSourceTipUuid,
+      'empty fork tip should equal fork source tip UUID',
+    )
+  })
+
+  it('fork first new message parent equals fork source tip', async () => {
+    const sourceId = uid()
+    const turnId = generateTurnId()
+
+    // Write messages to source
+    let tip: string | null = null
+    tip = await appendMessageEntry(TEST_CWD, sourceId, {
+      parentUuid: tip, turnId,
+      role: 'user', message: makeUserMsg('Original'),
+    })
+    tip = await appendMessageEntry(TEST_CWD, sourceId, {
+      parentUuid: tip, turnId,
+      role: 'assistant', message: makeAssistantMsg('Original reply'),
+    })
+
+    const forkResult = await forkSession(TEST_CWD, sourceId)
+    assert.ok(forkResult)
+
+    // Write first message in fork — parent should be fork source tip
+    const forkFirstUuid = await appendMessageEntry(TEST_CWD, forkResult.sessionId, {
+      parentUuid: forkResult.forkSourceTipUuid,
+      turnId: generateTurnId(),
+      role: 'user',
+      message: makeUserMsg('First fork message'),
+    })
+
+    // Verify via raw file read
+    const forkFilePath = sessionFilePath(TEST_CWD, forkResult.sessionId)
+    const content = await readFile(forkFilePath, 'utf8')
+    const entries = content.trim().split('\n').filter(Boolean).map((l: string) => JSON.parse(l))
+
+    const userEntry = entries.find((e: any) =>
+      e.entryKind === 'message' && e.role === 'user' && e.message.content === 'First fork message'
+    )
+    assert.ok(userEntry, 'fork first user message should exist')
+    assert.equal(
+      userEntry.parentUuid,
+      forkResult.forkSourceTipUuid,
+      'fork first message parent should be fork source tip',
+    )
+  })
+})
+
+// ─────────────────────────────────────────────────────────────
+// Test 14: DAG multi-hop healing + compact boundary protection
+// ─────────────────────────────────────────────────────────────
+
+describe('DAG multi-hop healing', () => {
+  it('heals across multiple logicalParentUuid hops', async () => {
+    const sessionId = uid()
+    const filePath = sessionFilePath(TEST_CWD, sessionId)
+    await mkdir(path.dirname(filePath), { recursive: true })
+
+    const now = new Date().toISOString()
+    // Chain: e1 (valid) -> e2 (broken parent, logical->e1)
+    //        e3 (broken parent, logical->e2) -> e4 (valid parent=e3)
+    const entries: SessionEntry[] = [
+      {
+        entryKind: 'message', uuid: 'mh1', sessionId, cwd: TEST_CWD,
+        timestamp: now, parentUuid: null, logicalParentUuid: null,
+        turnId: generateTurnId(), role: 'user',
+        message: makeUserMsg('Root message'),
+      } as MessageEntry,
+      {
+        entryKind: 'message', uuid: 'mh2', sessionId, cwd: TEST_CWD,
+        timestamp: new Date(Date.now() + 1000).toISOString(),
+        parentUuid: 'MISSING-1', logicalParentUuid: 'mh1',
+        turnId: generateTurnId(), role: 'assistant',
+        message: makeAssistantMsg('After first break — heals to mh1'),
+      } as MessageEntry,
+      {
+        entryKind: 'message', uuid: 'mh3', sessionId, cwd: TEST_CWD,
+        timestamp: new Date(Date.now() + 2000).toISOString(),
+        parentUuid: 'MISSING-2', logicalParentUuid: 'mh2',
+        turnId: generateTurnId(), role: 'user',
+        message: makeUserMsg('After second break — heals through mh2 to mh1'),
+      } as MessageEntry,
+      {
+        entryKind: 'message', uuid: 'mh4', sessionId, cwd: TEST_CWD,
+        timestamp: new Date(Date.now() + 3000).toISOString(),
+        parentUuid: 'mh3', logicalParentUuid: null,
+        turnId: generateTurnId(), role: 'assistant',
+        message: makeAssistantMsg('Final message — reachable from mh3'),
+      } as MessageEntry,
+    ]
+
+    const lines = entries.map(e => serializeEntry(e)).join('\n') + '\n'
+    await writeFile(filePath, lines, 'utf8')
+
+    const result = await loadSession(TEST_CWD, sessionId)
+    assert.equal(result.ok, true, 'should load successfully')
+    if (!result.ok) throw new Error('unreachable')
+
+    const contents = result.messages.map(m => (m as { content?: string }).content)
+    assert.ok(contents.includes('After second break — heals through mh2 to mh1'),
+      'should recover message after healing 2 hops')
+    assert.ok(contents.includes('Final message — reachable from mh3'))
+    assert.ok((result.resumeStats?.healedHops ?? 0) >= 2,
+      'should have healed at least 2 hops')
+  })
+
+  it('does not heal past compact boundary', async () => {
+    const sessionId = uid()
+    const filePath = sessionFilePath(TEST_CWD, sessionId)
+    await mkdir(path.dirname(filePath), { recursive: true })
+
+    const now = new Date().toISOString()
+    const entries: SessionEntry[] = [
+      {
+        entryKind: 'message', uuid: 'cb1', sessionId, cwd: TEST_CWD,
+        timestamp: now, parentUuid: null, logicalParentUuid: null,
+        turnId: generateTurnId(), role: 'user',
+        message: makeUserMsg('Pre-compaction message'),
+      } as MessageEntry,
+      {
+        // Compact boundary
+        entryKind: 'message', uuid: 'cb2', sessionId, cwd: TEST_CWD,
+        timestamp: new Date(Date.now() + 1000).toISOString(),
+        parentUuid: null, logicalParentUuid: 'cb1',
+        turnId: generateTurnId(), role: 'user',
+        message: {
+          role: 'context_summary', content: 'Compacted', compressedCount: 1, timestamp: Date.now(),
+        } as ChatMessage,
+        isCompactBoundary: true,
+      } as MessageEntry,
+      {
+        entryKind: 'message', uuid: 'cb3', sessionId, cwd: TEST_CWD,
+        timestamp: new Date(Date.now() + 2000).toISOString(),
+        parentUuid: 'BROKEN', logicalParentUuid: 'cb2',
+        turnId: generateTurnId(), role: 'assistant',
+        message: makeAssistantMsg('Post-compaction message'),
+      } as MessageEntry,
+    ]
+
+    const lines = entries.map(e => serializeEntry(e)).join('\n') + '\n'
+    await writeFile(filePath, lines, 'utf8')
+
+    const result = await loadSession(TEST_CWD, sessionId)
+    assert.equal(result.ok, true)
+    if (!result.ok) throw new Error('unreachable')
+
+    const contents = result.messages.map(m => (m as { content?: string }).content)
+    // Should NOT include pre-compaction message because healing stops at boundary
+    assert.ok(!contents.includes('Pre-compaction message'),
+      'should not heal past compact boundary')
+    assert.ok(result.resumeStats?.wasTruncated, 'should report truncation')
+  })
+})
+
+// ─────────────────────────────────────────────────────────────
+// Test 15: DAG truncated sentinel message
+// ─────────────────────────────────────────────────────────────
+
+describe('DAG truncated sentinel', () => {
+  it('includes partial recovery sentinel when chain is truncated', async () => {
+    const sessionId = uid()
+    const filePath = sessionFilePath(TEST_CWD, sessionId)
+    await mkdir(path.dirname(filePath), { recursive: true })
+
+    const entries: SessionEntry[] = [
+      {
+        entryKind: 'message', uuid: 'ts1', sessionId, cwd: TEST_CWD,
+        timestamp: new Date().toISOString(),
+        parentUuid: 'NONEXISTENT', logicalParentUuid: null,
+        turnId: generateTurnId(), role: 'user',
+        message: makeUserMsg('Orphan message — no healing possible'),
+      } as MessageEntry,
+    ]
+
+    const lines = entries.map(e => serializeEntry(e)).join('\n') + '\n'
+    await writeFile(filePath, lines, 'utf8')
+
+    const result = await loadSession(TEST_CWD, sessionId)
+    assert.equal(result.ok, true)
+    if (!result.ok) throw new Error('unreachable')
+
+    const sentinel = result.messages.find(
+      m => (m as { content?: string }).content?.includes('Session recovery was partial'),
+    )
+    assert.ok(sentinel, 'sentinel should be present when recovery is truncated')
+    assert.equal(sentinel!.role, 'user')
+  })
+})
+
+// ─────────────────────────────────────────────────────────────
+// Test 16: DAG reAppendSessionMetadata parentUuid chain
+// ─────────────────────────────────────────────────────────────
+
+describe('DAG reAppendSessionMetadata', () => {
+  it('chains metadata entries to last entry UUID instead of null', async () => {
+    const sessionId = uid()
+
+    const u1 = await appendMessageEntry(TEST_CWD, sessionId, {
+      parentUuid: null,
+      turnId: generateTurnId(),
+      role: 'user',
+      message: makeUserMsg('Initial'),
+    })
+
+    const a1 = await appendMessageEntry(TEST_CWD, sessionId, {
+      parentUuid: u1,
+      turnId: generateTurnId(),
+      role: 'assistant',
+      message: makeAssistantMsg('Reply'),
+    })
+
+    await reAppendSessionMetadata(TEST_CWD, sessionId, {
+      latestTip: a1,
+      lastActiveTurn: 'test-turn',
+      breaker: { consecutiveFailures: 0, maxFailures: 3, opened: false },
+      forkSourceInfo: {
+        sessionId: 'parent-session',
+        tipUuid: 'parent-tip',
+        rootLogicalParentUuid: 'parent-root',
+      },
+      envState: { cwd: TEST_CWD, model: 'test-model' },
+    })
+
+    // Read file and inspect the metadata entries
+    const filePath = sessionFilePath(TEST_CWD, sessionId)
+    const content = await readFile(filePath, 'utf8')
+    const entries = content.trim().split('\n').filter(Boolean).map((l: string) => JSON.parse(l))
+
+    const metaEntries = entries.filter((e: any) => e.entryKind === 'meta')
+    const sessionStateEntry = metaEntries.find(
+      (e: any) => e.metaType === 'session_state' && e.payload.latestTip === a1,
+    )
+    assert.ok(sessionStateEntry, 'session_state entry should exist')
+
+    // parentUuid should be a1 (the last message entry), not null
+    assert.equal(
+      sessionStateEntry.parentUuid,
+      a1,
+      'session_state parentUuid should chain to last message entry (a1)',
+    )
+
+    // Verify forkSourceInfo fields
+    assert.equal(sessionStateEntry.payload.forkSourceSessionId, 'parent-session')
+    assert.equal(sessionStateEntry.payload.rootLogicalParentUuid, 'parent-root')
+
+    const envEntry = metaEntries.find((e: any) => e.metaType === 'env_state')
+    assert.ok(envEntry, 'env_state entry should exist')
+    assert.equal(
+      envEntry.parentUuid,
+      a1,
+      'env_state parentUuid should also chain to last message entry',
+    )
   })
 })
