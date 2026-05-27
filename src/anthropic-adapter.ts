@@ -404,17 +404,55 @@ export class AnthropicModelAdapter implements ModelAdapter {
       headers['x-api-key'] = runtime.apiKey
     }
 
-    const toolDefs = this.tools.list().map(tool =>
-      JSON.parse(stableJson({
-        name: tool.name,
-        description: tool.description,
-        input_schema: tool.inputSchema,
-      }))
-    )
-    // BP1: Last tool definition gets cache_control
-    if (toolDefs.length > 0) {
-      const lastTool = toolDefs[toolDefs.length - 1] as Record<string, unknown>
-      lastTool.cache_control = { type: 'ephemeral' }
+    const compiled = this.tools.compileVisibleTools({
+      activatedCapabilities: new Set(), // adapter doesn't track activation state directly
+    })
+
+    // Build ordered tool list with dedup: [resident] → [shadow] → [activated]
+    // If the same name appears in both shadow and activated, keep only the activated version
+    const activatedNames = new Set(compiled.activatedTools.map(t => t.name))
+    const dedupedShadow = compiled.shadowTools.filter(t => !activatedNames.has(t.name))
+
+    const toolDefs: Record<string, unknown>[] = []
+
+    for (const rt of compiled.residentTools) {
+      toolDefs.push(JSON.parse(stableJson({
+        name: rt.name,
+        description: rt.description,
+        input_schema: rt.input_schema,
+      })))
+    }
+
+    for (const st of dedupedShadow) {
+      toolDefs.push(JSON.parse(stableJson({
+        name: st.name,
+        description: st.description,
+        input_schema: st.input_schema,
+      })))
+    }
+
+    for (const at of compiled.activatedTools) {
+      toolDefs.push(JSON.parse(stableJson({
+        name: at.name,
+        description: at.description,
+        input_schema: at.input_schema,
+      })))
+    }
+
+    // BP1: Cache breakpoint on last shadow schema.
+    // If no shadow schemas, put on last resident tool.
+    // Activated tools do NOT carry cache_control (they change dynamically).
+    if (dedupedShadow.length > 0) {
+      const shadowStart = compiled.residentTools.length
+      const lastShadowIdx = shadowStart + dedupedShadow.length - 1
+      if (toolDefs[lastShadowIdx]) {
+        (toolDefs[lastShadowIdx] as Record<string, unknown>).cache_control = { type: 'ephemeral' }
+      }
+    } else if (toolDefs.length > 0) {
+      const lastResidentIdx = compiled.residentTools.length - 1
+      if (toolDefs[lastResidentIdx]) {
+        (toolDefs[lastResidentIdx] as Record<string, unknown>).cache_control = { type: 'ephemeral' }
+      }
     }
 
     const requestBody = {
