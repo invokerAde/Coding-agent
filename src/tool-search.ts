@@ -36,18 +36,30 @@ function tokenize(text: string): string[] {
     .filter(t => t.length > 0 && !STOP_WORDS.has(t))
 }
 
+/** Word-boundary match: term appears as a whole word or at a separator boundary */
+function wordBoundaryMatch(term: string, text: string): boolean {
+  const lower = text.toLowerCase()
+  const idx = lower.indexOf(term.toLowerCase())
+  if (idx === -1) return false
+  const leftOk = idx === 0 || /[^a-z0-9]/.test(lower[idx - 1]!)
+  const rightOk = idx + term.length === lower.length || /[^a-z0-9]/.test(lower[idx + term.length]!)
+  return leftOk && rightOk
+}
+
 /**
- * Search capabilities by query string.
+ * Search capabilities by query string using deterministic integer scoring.
  *
  * Algorithm:
  * 1. Extract mandatory +terms and optional terms from query
- * 2. Exact name match → instant top result (score 100)
- * 3. For each capability, compute weighted score:
- *    - Name token overlap (weight: 10 per token)
- *    - searchHints overlap (weight: 5 per token)
- *    - Description weak match (weight: 1 per token)
- *    - +term penalty: if mandatory terms missing, score = 0
- * 4. Sort by score descending, truncate to topK
+ * 2. Exact name match → instant single result (score 100)
+ * 3. mcp__ prefix match → all matching results (score 95), stable sorted
+ * 4. For each capability, compute integer score:
+ *    - Name slice (CamelCase/separator tokens): MCP exact +12/partial +6, other +10/+5
+ *    - searchHints word-boundary match: +4 per term
+ *    - Description word-boundary match: +2 per term
+ *    - Full-name fallback: +3 per term (only if above dimensions contribute 0)
+ *    - +term mandatory filter: if any mandatory term is absent, score = 0
+ * 5. Stable sort: score desc → priority desc → name asc, truncate to topK
  */
 export function searchCapabilities(
   capabilities: OperationalCapability[],
@@ -125,70 +137,89 @@ export function searchCapabilities(
     }
     if (missingMandatory) continue
 
-    // Kind-based weighting: MCP and plugin deferred capabilities get score boost
-    let kindMultiplier = 1.0
-    if (cap.kind === 'mcp') kindMultiplier = 1.2
-    else if (cap.kind === 'skill') kindMultiplier = 1.1
-
     let score = 0
     const hitReasons: string[] = []
+    const isMcp = cap.kind === 'mcp' || cap.source === 'plugin'
 
-    // Name token matching (weight: 10)
+    // Name slice matching: tokenize capability name, match query terms against slices
     const nameTokens = tokenize(cap.name)
     let nameHits = 0
+    let exactHits = 0
+    let partialHits = 0
     for (const qt of scoringTerms) {
+      let hasExact = false
       for (const nt of nameTokens) {
-        if (nt.includes(qt) || qt.includes(nt)) {
-          nameHits += 1
+        if (nt === qt) { hasExact = true; break }
+      }
+      if (hasExact) {
+        exactHits += 1
+        nameHits += 1
+      } else {
+        for (const nt of nameTokens) {
+          if (nt.includes(qt) || qt.includes(nt)) { partialHits += 1; nameHits += 1; break }
         }
       }
     }
     if (nameHits > 0) {
-      score += nameHits * 10
+      const nameWeight = isMcp
+        ? exactHits * 12 + partialHits * 6
+        : exactHits * 10 + partialHits * 5
+      score += nameWeight
       hitReasons.push(`name:${nameHits}`)
     }
 
-    // Search hints matching (weight: 5)
+    // Search hints matching: word-boundary, +4 per term hit
     let hintHits = 0
     for (const qt of scoringTerms) {
       for (const hint of cap.searchHints) {
-        const hintTokens = tokenize(hint)
-        for (const ht of hintTokens) {
-          if (ht.includes(qt) || qt.includes(ht)) {
-            hintHits += 1
-          }
+        if (wordBoundaryMatch(qt, hint)) {
+          hintHits += 1
         }
       }
     }
     if (hintHits > 0) {
-      score += hintHits * 5
+      score += hintHits * 4
       hitReasons.push(`hints:${hintHits}`)
     }
 
-    // Description weak match (weight: 1)
+    // Description weak match: word-boundary, +2 per term hit
     let descHits = 0
-    const descTokens = tokenize(cap.description)
     for (const qt of scoringTerms) {
-      for (const dt of descTokens) {
-        if (dt.includes(qt) || qt.includes(dt)) {
-          descHits += 1
-        }
+      if (wordBoundaryMatch(qt, cap.description)) {
+        descHits += 1
       }
     }
     if (descHits > 0) {
-      score += descHits * 1
+      score += descHits * 2
       hitReasons.push(`desc:${descHits}`)
     }
 
-    score = Math.round(score * kindMultiplier)
+    // Full-name fallback: if no other dimension contributed, check full name contains term
+    if (score === 0) {
+      let fullNameHits = 0
+      const nameLower = cap.name.toLowerCase()
+      for (const qt of scoringTerms) {
+        if (nameLower.includes(qt)) {
+          fullNameHits += 1
+        }
+      }
+      if (fullNameHits > 0) {
+        score += fullNameHits * 3
+        hitReasons.push(`fullname:${fullNameHits}`)
+      }
+    }
 
     if (score > 0) {
       results.push({ capability: cap, score, hitReasons })
     }
   }
 
-  // Sort by score descending
-  results.sort((a, b) => b.score - a.score)
+  // Stable sort: score desc → priority desc → name asc
+  results.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score
+    if (b.capability.priority !== a.capability.priority) return b.capability.priority - a.capability.priority
+    return a.capability.name.localeCompare(b.capability.name)
+  })
 
   return results.slice(0, topK)
 }
