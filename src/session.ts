@@ -166,22 +166,6 @@ const LEGACY_EVENT_TYPES = new Set([
   'collapse',
 ])
 
-type EventType = 'system' | 'user' | 'assistant' | 'thinking' | 'progress' | 'tool_call' | 'tool_result' | 'context_compacted' | 'context_summary_message' | 'state_reinjected' | 'tool_result_cleared' | 'dehydrated_placeholder' | 'compact_circuit_breaker_opened' | 'compact_circuit_breaker_reset' | 'rename'
-
-type SessionEvent = {
-  type: EventType
-  message?: ChatMessage
-  uuid: string
-  timestamp: string
-  sessionId: string
-  cwd: string
-  parentUuid: string | null
-  logicalParentUuid?: string | null
-  subtype?: string
-  compactMetadata?: { trigger: string; preTokens: number; postTokens: number }
-  title?: string
-}
-
 function projectDirName(cwd: string): string {
   return cwd.replace(/[/\\:]+/g, '-').replace(/^-+/, '')
 }
@@ -194,135 +178,19 @@ function sessionFilePath(cwd: string, sessionId: string): string {
   return path.join(projectDir(cwd), `${sessionId}.jsonl`)
 }
 
-function roleToType(role: string): EventType {
-  switch (role) {
-    case 'system': return 'system'
-    case 'user': return 'user'
-    case 'assistant': return 'assistant'
-    case 'assistant_thinking': return 'thinking'
-    case 'assistant_progress': return 'progress'
-    case 'assistant_tool_call': return 'tool_call'
-    case 'tool_result': return 'tool_result'
-    case 'context_summary': return 'context_summary_message'
-    case 'state_reinjection': return 'state_reinjected'
-    case 'dehydrated_placeholder': return 'dehydrated_placeholder'
-    case 'media_placeholder': return 'dehydrated_placeholder'
-    default: return 'user'
-  }
-}
-
-function ensureMessageId(message: ChatMessage): string {
-  if (message.id) return message.id
-  message.id = randomUUID()
-  return message.id
-}
-
-function wrapEvent(message: ChatMessage, sessionId: string, cwd: string, parentUuid: string | null): string {
-  const uuid = ensureMessageId(message)
-  const event: SessionEvent = {
-    type: roleToType(message.role),
-    message,
-    uuid,
-    timestamp: new Date().toISOString(),
-    sessionId,
-    cwd,
-    parentUuid,
-  }
-  return JSON.stringify(event)
-}
-
-function parseEvent(line: string): SessionEvent | null {
-  try {
-    return JSON.parse(line) as SessionEvent
-  } catch {
-    return null
-  }
-}
-
-function unwrapMessage(event: SessionEvent): ChatMessage | null {
-  if (event.message) {
-    return {
-      ...event.message,
-      id: event.uuid,
-    } as ChatMessage
-  }
-  return null
-}
-
-
 function hasLegacyEvents(lines: string[]): boolean {
   for (const line of lines) {
-    const event = parseEvent(line)
-    if (event && LEGACY_EVENT_TYPES.has(event.type)) return true
-    // Old-style 'summary' event type with subtype
-    if (event?.type === 'summary' as string) return true
+    try {
+      const obj = JSON.parse(line) as Record<string, unknown>
+      if (obj.type && typeof obj.type === 'string') {
+        if (LEGACY_EVENT_TYPES.has(obj.type)) return true
+        if (obj.type === 'summary') return true
+      }
+    } catch {
+      // skip unparseable lines
+    }
   }
   return false
-}
-
-async function readLastEventUuid(filePath: string): Promise<string | null> {
-  try {
-    const content = await readFile(filePath, 'utf8')
-    const lines = content.trim().split('\n').filter(Boolean)
-    if (lines.length === 0) return null
-    const event = parseEvent(lines[lines.length - 1]!)
-    return event?.uuid ?? null
-  } catch {
-    return null
-  }
-}
-
-async function readExistingEventUuids(filePath: string): Promise<Set<string>> {
-  try {
-    const content = await readFile(filePath, 'utf8')
-    const ids = new Set<string>()
-    for (const line of content.trim().split('\n').filter(Boolean)) {
-      const event = parseEvent(line)
-      if (event?.uuid) {
-        ids.add(event.uuid)
-      }
-    }
-    return ids
-  } catch {
-    return new Set()
-  }
-}
-
-/**
- * @deprecated Use appendMessageEntry() for DAG-based persistence.
- */
-export async function saveSession(
-  cwd: string,
-  sessionId: string,
-  messages: ChatMessage[],
-  alreadySavedCount: number = 0,
-): Promise<void> {
-  const dir = projectDir(cwd)
-  const filePath = sessionFilePath(cwd, sessionId)
-  await mkdir(dir, { recursive: true })
-
-  const existingIds = await readExistingEventUuids(filePath)
-  const nonSystemMessages = messages.slice(1)
-  const toSave = nonSystemMessages.filter((message, index) => {
-    if (message.id && existingIds.has(message.id)) {
-      return false
-    }
-    if (message.id && !existingIds.has(message.id)) {
-      return true
-    }
-    return index >= alreadySavedCount
-  })
-  if (toSave.length === 0) return
-
-  let parentUuid = await readLastEventUuid(filePath)
-  const lines: string[] = []
-  for (const m of toSave) {
-    const line = wrapEvent(m, sessionId, cwd, parentUuid)
-    const parsed = JSON.parse(line) as SessionEvent
-    parentUuid = parsed.uuid
-    lines.push(line)
-  }
-  await appendFile(filePath, lines.join('\n') + '\n', 'utf8')
 }
 
 /**
@@ -334,114 +202,20 @@ export async function appendBreakerEvent(
   sessionId: string,
   eventType: 'compact_circuit_breaker_opened' | 'compact_circuit_breaker_reset',
 ): Promise<void> {
-  const dir = projectDir(cwd)
-  const filePath = sessionFilePath(cwd, sessionId)
-  await mkdir(dir, { recursive: true })
-
-  const lastUuid = await readLastEventUuid(filePath)
-  const event: SessionEvent = {
-    type: eventType,
-    uuid: randomUUID(),
-    timestamp: new Date().toISOString(),
-    sessionId,
-    cwd,
+  const lastUuid = await readLastEntryUuid(sessionFilePath(cwd, sessionId))
+  const opened = eventType === 'compact_circuit_breaker_opened'
+  await appendMetadataEntry(cwd, sessionId, {
     parentUuid: lastUuid,
-  }
-  await appendFile(filePath, JSON.stringify(event) + '\n', 'utf8')
-}
-
-/**
- * Write compaction events using the new event model.
- * Writes context_compacted, state_reinjected, context_summary_message, and tail events to the session log.
- * @deprecated Use appendCompactionEntries() instead.
- */
-export async function appendCompactionEvents(
-  cwd: string,
-  sessionId: string,
-  result: AutoCompactPipelineResult,
-): Promise<void> {
-  const dir = projectDir(cwd)
-  const filePath = sessionFilePath(cwd, sessionId)
-  await mkdir(dir, { recursive: true })
-
-  const lastUuid = await readLastEventUuid(filePath)
-  const now = new Date().toISOString()
-  let parentUuid = lastUuid
-
-  // 1. context_compacted event
-  const compactedEvent: SessionEvent = {
-    type: 'context_compacted',
-    uuid: randomUUID(),
-    timestamp: now,
-    sessionId,
-    cwd,
-    parentUuid,
-    compactMetadata: {
-      trigger: result.trigger,
-      preTokens: result.tokensBefore,
-      postTokens: result.tokensAfter,
+    metaType: 'session_state',
+    payload: {
+      breaker: {
+        consecutiveFailures: opened ? 3 : 0,
+        maxFailures: 3,
+        opened,
+        openedAt: opened ? Date.now() : undefined,
+      },
     },
-  }
-  parentUuid = compactedEvent.uuid
-
-  const allLines: string[] = [JSON.stringify(compactedEvent)]
-
-  // 2. state_reinjected event
-  const reinjectedEvent: SessionEvent = {
-    type: 'state_reinjected',
-    uuid: randomUUID(),
-    timestamp: now,
-    sessionId,
-    cwd,
-    parentUuid,
-    message: result.stateReinjection,
-  }
-  parentUuid = reinjectedEvent.uuid
-  allLines.push(JSON.stringify(reinjectedEvent))
-
-  // 3. context_summary message event (real message, not fake user)
-  const summaryLine = wrapEvent(result.summary, sessionId, cwd, parentUuid)
-  const summaryParsed = JSON.parse(summaryLine) as SessionEvent
-  parentUuid = summaryParsed.uuid
-  allLines.push(summaryLine)
-
-  // 4. Retained L4 tail messages
-  // result.messages = [summary, reinjection, ...retainedL4Tail]
-  const retainedTail = result.messages.slice(2)
-  for (const msg of retainedTail) {
-    const line = wrapEvent(msg, sessionId, cwd, parentUuid)
-    const parsed = JSON.parse(line) as SessionEvent
-    parentUuid = parsed.uuid
-    allLines.push(line)
-  }
-
-  // 5. Dehydration stats as tool_result_cleared events
-  for (let i = 0; i < result.dehydrationStats.toolResultsCleared; i++) {
-    const event: SessionEvent = {
-      type: 'tool_result_cleared',
-      uuid: randomUUID(),
-      timestamp: now,
-      sessionId,
-      cwd,
-      parentUuid,
-    }
-    parentUuid = event.uuid
-    allLines.push(JSON.stringify(event))
-  }
-  for (let i = 0; i < result.dehydrationStats.mediaPlaceholdersCreated; i++) {
-    const event: SessionEvent = {
-      type: 'dehydrated_placeholder',
-      uuid: randomUUID(),
-      timestamp: now,
-      sessionId,
-      cwd,
-      parentUuid,
-    }
-    parentUuid = event.uuid
-    allLines.push(JSON.stringify(event))
-  }
-
-  await appendFile(filePath, allLines.join('\n') + '\n', 'utf8')
+  })
 }
 
 /**
@@ -586,25 +360,6 @@ export type LoadSessionResult =
       resumeStats?: DagResumeResult['resumeStats']
     }
   | { ok: false; reason: 'not_found' | 'legacy_unavailable' | 'empty' }
-
-export function recoverCircuitBreakerState(events: SessionEvent[]): CircuitBreakerState | undefined {
-  // Scan for the last breaker boundary event to determine current state
-  for (let i = events.length - 1; i >= 0; i--) {
-    const event = events[i]!
-    if (event.type === 'compact_circuit_breaker_reset') {
-      return undefined  // breaker was manually reset, not opened
-    }
-    if (event.type === 'compact_circuit_breaker_opened') {
-      return {
-        consecutiveFailures: 3,
-        maxFailures: 3,
-        opened: true,
-        openedAt: new Date(event.timestamp).getTime(),
-      }
-    }
-  }
-  return undefined
-}
 
 // ── DAG Index Types ──
 
@@ -1235,82 +990,84 @@ export async function loadTranscript(
     const entries: PersistedTranscriptEntry[] = []
 
     for (const line of lines) {
-      const event = parseEvent(line)
-      if (!event) continue
+      const entry = parseEntry(line)
+      if (!entry) continue
 
-      const msg = (event.message ?? {}) as Record<string, unknown>
+      if (entry.entryKind === 'meta') {
+        const meta = entry as MetadataEntry
+        switch (meta.metaType) {
+          case 'summary':
+            entries.push({
+              kind: 'assistant',
+              body: `[Context compacted: ${(meta.payload.preTokens as number) ?? '?'} → ${(meta.payload.postTokens as number) ?? '?'} tokens]`,
+            })
+            break
+          case 'session_state':
+            if (meta.payload.breaker) {
+              entries.push({
+                kind: 'assistant',
+                body: `[Circuit breaker state: ${(meta.payload.breaker as Record<string,unknown>).opened ? 'opened' : 'closed'}]`,
+              })
+            }
+            if (meta.payload.forkSourceSessionId) {
+              entries.push({
+                kind: 'assistant',
+                body: `[Forked from session ${meta.payload.forkSourceSessionId as string}]`,
+              })
+            }
+            break
+          case 'title':
+            entries.push({
+              kind: 'assistant',
+              body: `[Renamed to: ${meta.payload.title as string}]`,
+            })
+            break
+        }
+        continue
+      }
 
-      switch (event.type) {
+      const msgEntry = entry as MessageEntry
+      const raw = msgEntry.message as Record<string, unknown>
+      switch (msgEntry.role) {
         case 'user':
-          entries.push({ kind: 'user', body: typeof msg.content === 'string' ? msg.content : '' })
+          entries.push({
+            kind: 'user',
+            body: typeof raw.content === 'string' ? raw.content : '',
+          })
           break
         case 'assistant':
-          entries.push({ kind: 'assistant', body: typeof msg.content === 'string' ? msg.content : '' })
+          entries.push({
+            kind: 'assistant',
+            body: typeof raw.content === 'string' ? raw.content : '',
+          })
           break
         case 'progress':
-          entries.push({ kind: 'progress', body: typeof msg.content === 'string' ? msg.content : '' })
+          entries.push({
+            kind: 'progress',
+            body: typeof raw.content === 'string' ? raw.content : '',
+          })
           break
         case 'tool_call':
           entries.push({
             kind: 'tool',
-            toolName: typeof msg.toolName === 'string' ? msg.toolName : 'unknown',
+            toolName:
+              'toolName' in msgEntry.message
+                ? String(msgEntry.message.toolName)
+                : 'unknown',
             status: 'success',
-            body: JSON.stringify(msg.input ?? ''),
+            body: JSON.stringify(
+              'input' in msgEntry.message ? msgEntry.message.input : '',
+            ),
           })
           break
-        case 'context_summary_message':
-          entries.push({
-            kind: 'assistant',
-            body: `[Context summary: ${typeof msg.compressedCount === 'number' ? msg.compressedCount : '?'} messages compressed]\n${typeof msg.content === 'string' ? msg.content.slice(0, 500) : ''}`,
-          })
+        case 'thinking':
+          // thinking blocks are rendered as assistant content
           break
-        case 'context_compacted':
-          entries.push({
-            kind: 'assistant',
-            body: `[Context compacted: ${event.compactMetadata?.preTokens ?? '?'} → ${event.compactMetadata?.postTokens ?? '?'} tokens]`,
-          })
+        case 'tool_result':
+          // tool results shown in tool entries already
           break
-        case 'state_reinjected':
-          entries.push({
-            kind: 'assistant',
-            body: `[State restored after compaction]`,
-          })
+        default:
           break
-        case 'tool_result_cleared':
-          entries.push({
-            kind: 'progress',
-            body: `[Tool result cleared for context space]`,
-          })
-          break
-        case 'dehydrated_placeholder':
-          entries.push({
-            kind: 'progress',
-            body: `[Content dehydrated for context space]`,
-          })
-          break
-        case 'compact_circuit_breaker_opened':
-          entries.push({
-            kind: 'assistant',
-            body: `[Context compaction circuit breaker opened — auto compaction disabled. Use /compact to retry manually.]`,
-          })
-          break
-        case 'compact_circuit_breaker_reset':
-          entries.push({
-            kind: 'assistant',
-            body: `[Context compaction circuit breaker reset — auto compaction re-enabled.]`,
-          })
-          break
-        // Legacy event types — render as incompatible marker
-        default: {
-          const eventType = event.type as string
-          if (LEGACY_EVENT_TYPES.has(eventType) || eventType === 'summary') {
-            entries.push({
-              kind: 'legacy',
-              body: `[Legacy session: created with an older version of MiniCode, cannot be fully reconstructed.]`,
-            })
-          }
-          break
-        }
       }
     }
 
