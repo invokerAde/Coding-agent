@@ -1531,3 +1531,108 @@ describe('DAG reAppendSessionMetadata', () => {
     assert.equal(ss!.rootLogicalParentUuid, 'original-root-logical')
   })
 })
+
+// ─────────────────────────────────────────────────────────────
+// Test 17: DAG boundary scan diagnostics
+// ─────────────────────────────────────────────────────────────
+
+describe('DAG boundary scan behavior', () => {
+  it('loadSession parses only from compact boundary when boundary exists', async () => {
+    const sessionId = uid()
+
+    // Write 50 messages before compaction
+    let tip: string | null = null
+    for (let i = 0; i < 50; i++) {
+      tip = await appendMessageEntry(TEST_CWD, sessionId, {
+        parentUuid: tip,
+        turnId: generateTurnId(),
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        message: i % 2 === 0
+          ? makeUserMsg(`Pre-compact message ${i}`)
+          : makeAssistantMsg(`Pre-compact reply ${i}`),
+      })
+    }
+
+    // Compact
+    const mockResult: AutoCompactPipelineResult = {
+      messages: [
+        { role: 'context_summary', content: 'Summary of 50 messages', compressedCount: 50, timestamp: Date.now() } as ChatMessage,
+        { role: 'state_reinjection', content: 'State after compaction', currentPlan: 'test' } as ChatMessage,
+        makeUserMsg('Post-compact user message'),
+      ],
+      summary: { role: 'context_summary', content: 'Summary of 50 messages', compressedCount: 50, timestamp: Date.now() } as ChatMessage,
+      stateReinjection: { role: 'state_reinjection', content: 'State after compaction', currentPlan: 'test' } as ChatMessage,
+      tokensBefore: 10000, tokensAfter: 500,
+      removedCount: 50, trigger: 'manual',
+      dehydrationStats: { mediaPlaceholdersCreated: 0, toolResultsCleared: 0, toolResultsKept: 0, totalMessagesProcessed: 0 },
+      ptlRecoveryAttempts: 0,
+      circuitBreakerState: { consecutiveFailures: 0, maxFailures: 3, opened: false },
+      breakerJustOpened: false,
+    }
+
+    await appendCompactionEntries(TEST_CWD, sessionId, mockResult, tip, generateTurnId())
+
+    const result = await loadSession(TEST_CWD, sessionId)
+    assert.equal(result.ok, true)
+    if (!result.ok) throw new Error('unreachable')
+
+    // Should start from context_summary (boundary), not pre-compaction messages
+    assert.equal(result.messages[0]!.role, 'context_summary')
+    // Should NOT see any pre-compaction messages
+    const contents = result.messages.map(m => (m as { content?: string }).content)
+    const preCompactFound = contents.some(c => c?.startsWith('Pre-compact message'))
+    assert.equal(preCompactFound, false, 'should not load pre-compaction messages')
+  })
+
+  it('loadSession falls back to full-file recovery when no compact boundary exists', async () => {
+    const sessionId = uid()
+
+    // Write 10 messages without any compaction
+    let tip: string | null = null
+    for (let i = 0; i < 10; i++) {
+      tip = await appendMessageEntry(TEST_CWD, sessionId, {
+        parentUuid: tip,
+        turnId: generateTurnId(),
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        message: i % 2 === 0
+          ? makeUserMsg(`Message ${i}`)
+          : makeAssistantMsg(`Reply ${i}`),
+      })
+    }
+
+    const result = await loadSession(TEST_CWD, sessionId)
+    assert.equal(result.ok, true)
+    if (!result.ok) throw new Error('unreachable')
+
+    // All 10 messages should be loaded (full-file recovery)
+    assert.equal(result.messages.length, 10, 'should load all 10 messages from full file')
+  })
+
+  it('loadSession with boundary handles empty post-boundary content gracefully', async () => {
+    const sessionId = uid()
+    const filePath = sessionFilePath(TEST_CWD, sessionId)
+    await mkdir(path.dirname(filePath), { recursive: true })
+
+    // Write only a compact boundary entry (simulating a fully-compacted session)
+    const boundaryEntry: SessionEntry = {
+      entryKind: 'message',
+      uuid: 'boundary-only',
+      sessionId,
+      cwd: TEST_CWD,
+      timestamp: new Date().toISOString(),
+      parentUuid: null,
+      logicalParentUuid: 'some-ancestor',
+      turnId: generateTurnId(),
+      role: 'user',
+      message: { role: 'context_summary', content: 'Everything compacted', compressedCount: 100, timestamp: Date.now() } as ChatMessage,
+      isCompactBoundary: true,
+    } as MessageEntry
+
+    await writeFile(filePath, serializeEntry(boundaryEntry) + '\n', 'utf8')
+
+    const result = await loadSession(TEST_CWD, sessionId)
+    // Should not crash; either loads the boundary entry or reports empty
+    assert.ok(result.ok || (result.ok === false && result.reason === 'empty'),
+      'should handle boundary-only file without crashing')
+  })
+})
