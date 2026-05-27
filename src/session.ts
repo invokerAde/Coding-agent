@@ -394,18 +394,19 @@ function findCompactBoundary(entries: SessionEntry[]): number {
 const RESUME_TAIL_SCAN_BYTES = 64 * 1024
 
 /**
- * Phase 1 of resume: physical tail-first scan for compact boundary marker.
+ * Phase 1 of resume: locate the compact boundary via physical tail scan.
  *
  * Reads the last N bytes of the file and scans backward for a compact
  * boundary entry (isCompactBoundary=true, parentUuid=null).
  *
- * If boundary is found, returns only lines from boundary onward.
- * Falls back to full-file read if boundary not in tail window.
+ * Returns boundary location info so that phase 2 (loadSession) can start
+ * parsing only from the boundary onward. If no boundary is found,
+ * startLineIndex=0 signals full-file recovery.
  */
 async function scanResumeBoundary(filePath: string): Promise<{
-  boundaryIndex: number
-  totalLines: number
-  allLines: string[]
+  foundBoundary: boolean
+  startLineIndex: number
+  usedFallback: boolean
 }> {
   let stats
   try {
@@ -414,11 +415,11 @@ async function scanResumeBoundary(filePath: string): Promise<{
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
       throw err
     }
-    return { boundaryIndex: 0, totalLines: 0, allLines: [] }
+    return { foundBoundary: false, startLineIndex: 0, usedFallback: false }
   }
 
   if (stats.size === 0) {
-    return { boundaryIndex: 0, totalLines: 0, allLines: [] }
+    return { foundBoundary: false, startLineIndex: 0, usedFallback: false }
   }
 
   const readSize = Math.min(stats.size, RESUME_TAIL_SCAN_BYTES)
@@ -432,14 +433,31 @@ async function scanResumeBoundary(filePath: string): Promise<{
   const text = buf.toString('utf8')
   let lines = text.split('\n')
 
-  // If we started reading mid-file, the first "line" is partial — discard it
-  if (byteOffset > 0) {
+  // If we started reading mid-file, the first line is partial — discard it
+  const discardedPartial = byteOffset > 0
+  if (discardedPartial) {
     lines = lines.slice(1)
   }
 
   const cleanLines = lines.filter(l => l.trim().length > 0)
   if (cleanLines.length === 0) {
-    return { boundaryIndex: 0, totalLines: 0, allLines: [] }
+    return { foundBoundary: false, startLineIndex: 0, usedFallback: false }
+  }
+
+  // Count lines before tail window to compute global line indices
+  let linesBeforeWindow = 0
+  if (byteOffset > 0) {
+    // Read bytes before the window to count preceding lines
+    const preBuf = Buffer.alloc(byteOffset)
+    const preFd = await open(filePath, 'r')
+    await preFd.read(preBuf, 0, byteOffset, 0)
+    await preFd.close()
+    const preText = preBuf.toString('utf8')
+    linesBeforeWindow = preText.split('\n').filter(l => l.trim().length > 0).length
+    if (discardedPartial) {
+      // The first partial line in the tail window belongs to the last line
+      // counted in linesBeforeWindow, so we're correctly aligned
+    }
   }
 
   // Scan backward from tail for compact boundary
@@ -450,8 +468,11 @@ async function scanResumeBoundary(filePath: string): Promise<{
       (entry as MessageEntry).isCompactBoundary &&
       entry.parentUuid === null
     ) {
-      const sliced = cleanLines.slice(i)
-      return { boundaryIndex: 0, totalLines: sliced.length, allLines: sliced }
+      return {
+        foundBoundary: true,
+        startLineIndex: linesBeforeWindow + i,
+        usedFallback: false,
+      }
     }
   }
 
@@ -467,15 +488,14 @@ async function scanResumeBoundary(filePath: string): Promise<{
         (entry as MessageEntry).isCompactBoundary &&
         entry.parentUuid === null
       ) {
-        const sliced = fullLines.slice(i)
-        return { boundaryIndex: 0, totalLines: sliced.length, allLines: sliced }
+        return { foundBoundary: true, startLineIndex: i, usedFallback: true }
       }
     }
-    return { boundaryIndex: 0, totalLines: fullLines.length, allLines: fullLines }
+    return { foundBoundary: false, startLineIndex: 0, usedFallback: true }
   }
 
   // File fits in tail window, no boundary found
-  return { boundaryIndex: 0, totalLines: cleanLines.length, allLines: cleanLines }
+  return { foundBoundary: false, startLineIndex: 0, usedFallback: false }
 }
 
 function buildDagIndex(entries: SessionEntry[], startIndex: number): DagIndex {
@@ -705,19 +725,26 @@ export async function loadSession(
 ): Promise<LoadSessionResult> {
   try {
     const filePath = sessionFilePath(cwd, sessionId)
-    const { boundaryIndex, totalLines, allLines } = await scanResumeBoundary(filePath)
 
-    if (allLines.length === 0) return { ok: false, reason: 'empty' }
+    // Phase 1: locate compact boundary via tail scan
+    const { foundBoundary, startLineIndex, usedFallback } = await scanResumeBoundary(filePath)
 
-    if (hasLegacyEvents(allLines)) {
+    // Phase 2: read full file, parse only from boundary onward
+    const content = await readFile(filePath, 'utf8')
+    const lines = content.trim().split('\n').filter(Boolean)
+
+    if (lines.length === 0) return { ok: false, reason: 'empty' }
+
+    if (hasLegacyEvents(lines)) {
       return { ok: false, reason: 'legacy_unavailable' }
     }
 
+    // Only parse entries from startLineIndex onward
     const allEntries: SessionEntry[] = []
-    for (const line of allLines) {
-      const entry = parseEntry(line)
+    for (let i = startLineIndex; i < lines.length; i++) {
+      const entry = parseEntry(lines[i]!)
       if (!entry) {
-        if (hasLegacyEvents([line])) {
+        if (hasLegacyEvents([lines[i]!])) {
           return { ok: false, reason: 'legacy_unavailable' }
         }
         continue
@@ -1053,17 +1080,17 @@ export async function reAppendSessionMetadata(
     }
   }
 
-  // Write session_state
-  await appendMetadataEntry(cwd, sessionId, {
+  // Write session_state — chains to the last file entry
+  const sessionStateUuid = await appendMetadataEntry(cwd, sessionId, {
     parentUuid: lastUuid,
     metaType: 'session_state',
     payload: sessionStatePayload,
   })
 
-  // Write env_state if provided
+  // Write env_state — chains to the just-written session_state entry
   if (state.envState) {
     await appendMetadataEntry(cwd, sessionId, {
-      parentUuid: lastUuid,
+      parentUuid: sessionStateUuid,
       metaType: 'env_state',
       payload: state.envState as Record<string, unknown>,
     })

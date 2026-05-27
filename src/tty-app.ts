@@ -754,6 +754,7 @@ async function resumeSession(
     latestTip: loaded.tipUuid,
     lastActiveTurn: args.dagState.activeTurnId,
     breaker: loaded.circuitBreakerState,
+    forkSourceInfo: getForkSourceInfo(args.dagState),
     envState: { cwd: args.cwd, model: args.runtime?.model },
   })
 
@@ -809,6 +810,22 @@ function resolveParentUuid(
     return toolCallUuidByToolUseId.get(parentRef.toolUseId) ?? anchorUuid
   }
   return activeTipUuid
+}
+
+function getForkSourceInfo(dagState: DagSessionState): {
+  sessionId: string
+  tipUuid: string
+  rootLogicalParentUuid?: string | null
+} | undefined {
+  const s = dagState.latestMetadata.sessionState
+  if (s?.forkSourceSessionId) {
+    return {
+      sessionId: s.forkSourceSessionId,
+      tipUuid: s.forkSourceTipUuid ?? '',
+      rootLogicalParentUuid: s.rootLogicalParentUuid,
+    }
+  }
+  return undefined
 }
 
 async function handleInput(
@@ -872,6 +889,7 @@ async function handleInput(
           latestTip: firstNewUuid,
           lastActiveTurn: args.dagState.activeTurnId,
           breaker: args.circuitBreaker.getState(),
+          forkSourceInfo: getForkSourceInfo(args.dagState),
           envState: { cwd: args.cwd, model: args.runtime?.model },
         })
         args.sessionMessages.length = 0
@@ -948,6 +966,7 @@ async function handleInput(
         latestTip: args.dagState.activeTipUuid,
         lastActiveTurn: args.dagState.activeTurnId,
         breaker: args.circuitBreaker.getState(),
+        forkSourceInfo: getForkSourceInfo(args.dagState),
         envState: { cwd: args.cwd, model: args.runtime?.model },
       })
     }
@@ -1183,6 +1202,7 @@ async function handleInput(
           latestTip: firstNewUuid,
           lastActiveTurn: args.dagState.activeTurnId,
           breaker: args.circuitBreaker.getState(),
+          forkSourceInfo: getForkSourceInfo(args.dagState),
           envState: { cwd: args.cwd, model: args.runtime?.model },
         })
         if (result.breakerJustOpened) {
@@ -1550,6 +1570,7 @@ export async function runTtyApp(args: TtyAppArgs): Promise<void> {
         latestTip: permissionArgs.dagState.activeTipUuid,
         lastActiveTurn: permissionArgs.dagState.activeTurnId,
         breaker: permissionArgs.circuitBreaker.getState(),
+        forkSourceInfo: getForkSourceInfo(permissionArgs.dagState),
         envState: {
           cwd: permissionArgs.cwd,
           model: permissionArgs.runtime?.model,

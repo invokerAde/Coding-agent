@@ -1470,8 +1470,64 @@ describe('DAG reAppendSessionMetadata', () => {
     assert.ok(envEntry, 'env_state entry should exist')
     assert.equal(
       envEntry.parentUuid,
-      a1,
-      'env_state parentUuid should also chain to last message entry',
+      sessionStateEntry.uuid,
+      'env_state parentUuid should chain to the just-written session_state entry',
     )
+  })
+
+  it('preserves fork source info across multiple metadata re-appends', async () => {
+    const { reAppendSessionMetadata } = await import('../src/session.js')
+    const sessionId = uid()
+
+    // Write initial message
+    const u1 = await appendMessageEntry(TEST_CWD, sessionId, {
+      parentUuid: null,
+      turnId: generateTurnId(),
+      role: 'user',
+      message: makeUserMsg('Fork session initial'),
+    })
+
+    // First re-append: set fork info
+    await reAppendSessionMetadata(TEST_CWD, sessionId, {
+      latestTip: u1,
+      lastActiveTurn: 'turn-1',
+      forkSourceInfo: {
+        sessionId: 'original-session',
+        tipUuid: 'original-tip-uuid',
+        rootLogicalParentUuid: 'original-root-logical',
+      },
+      envState: { cwd: TEST_CWD, model: 'claude' },
+    })
+
+    // Write another message
+    const a1 = await appendMessageEntry(TEST_CWD, sessionId, {
+      parentUuid: u1,
+      turnId: generateTurnId(),
+      role: 'assistant',
+      message: makeAssistantMsg('Reply'),
+    })
+
+    // Second re-append: should still carry fork info
+    await reAppendSessionMetadata(TEST_CWD, sessionId, {
+      latestTip: a1,
+      lastActiveTurn: 'turn-2',
+      forkSourceInfo: {
+        sessionId: 'original-session',
+        tipUuid: 'original-tip-uuid',
+        rootLogicalParentUuid: 'original-root-logical',
+      },
+      envState: { cwd: TEST_CWD, model: 'claude' },
+    })
+
+    // Load and verify fork info survived both re-appends
+    const loaded = await loadSession(TEST_CWD, sessionId)
+    assert.equal(loaded.ok, true)
+    if (!loaded.ok) throw new Error('unreachable')
+
+    const ss = loaded.latestMetadata.sessionState
+    assert.ok(ss, 'sessionState should exist')
+    assert.equal(ss!.forkSourceSessionId, 'original-session')
+    assert.equal(ss!.forkSourceTipUuid, 'original-tip-uuid')
+    assert.equal(ss!.rootLogicalParentUuid, 'original-root-logical')
   })
 })
