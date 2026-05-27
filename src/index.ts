@@ -125,10 +125,10 @@ async function main(): Promise<void> {
       let resolvedResumeTarget = resumeTarget
 
       if (forkTarget) {
-        const forkedId = await forkSession(cwd, forkTarget)
-        if (forkedId) {
-          sessionId = forkedId
-          resolvedResumeTarget = forkedId
+        const forkResult = await forkSession(cwd, forkTarget)
+        if (forkResult) {
+          sessionId = forkResult.sessionId
+          resolvedResumeTarget = forkResult.sessionId
         } else {
           console.error(`Session ${forkTarget} not found or empty.`)
         }

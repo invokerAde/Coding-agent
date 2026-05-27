@@ -479,22 +479,33 @@ export async function runAgentTurn(args: {
     const awaitUserEntry = executedToolResults.find(entry => entry.result.awaitUser)
     if (awaitUserEntry) {
       const question = awaitUserEntry.result.output.trim()
-        if (question.length > 0) {
-          args.onAssistantMessage?.(question)
-          sessionMessages = [
-            ...sessionMessages,
-            {
-              role: 'assistant',
-              content: question,
-            },
-          ]
-        }
-        return { sessionMessages, runtime: compileCurrent(), turnId, turnPlan }
+      const isAnchor = !anchorSet
+      if (isAnchor) anchorSet = true
+      const assistantMsg: ChatMessage = { role: 'assistant', content: question }
+      turnPlan.push({
+        kind: 'assistant',
+        message: assistantMsg,
+        parentRef: isAnchor ? 'lastUserMessage' : 'anchor',
+        isAnchor,
+      })
+      if (question.length > 0) {
+        args.onAssistantMessage?.(question)
+        sessionMessages = [...sessionMessages, assistantMsg]
+      }
+      return { sessionMessages, runtime: compileCurrent(), turnId, turnPlan }
     }
   }
 
   const maxStepContent = `达到最大工具步数限制，已停止当前回合。`
   args.onAssistantMessage?.(maxStepContent)
+  const isAnchor = !anchorSet
+  if (isAnchor) anchorSet = true
+  turnPlan.push({
+    kind: 'assistant',
+    message: { role: 'assistant', content: maxStepContent },
+    parentRef: isAnchor ? 'lastUserMessage' : 'anchor',
+    isAnchor,
+  })
   return {
     sessionMessages: [
       ...sessionMessages,

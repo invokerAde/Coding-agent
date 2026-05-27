@@ -1043,19 +1043,19 @@ async function handleInput(
   }
 
   if (input === '/fork') {
-    const newId = await forkSession(args.cwd, args.sessionId)
-    if (!newId) {
+    const forkResult = await forkSession(args.cwd, args.sessionId)
+    if (!forkResult) {
       pushTranscriptEntry(state, {
         kind: 'assistant',
         body: 'No current session to fork.',
       })
       return false
     }
-    args.sessionId = newId
+    args.sessionId = forkResult.sessionId
     args.dagState = {
-      activeTipUuid: null,
+      activeTipUuid: forkResult.forkSourceTipUuid,
       activeTurnId: generateTurnId(),
-      currentSessionId: newId,
+      currentSessionId: forkResult.sessionId,
       compactLogicalParentUuid: null,
       latestMetadata: {},
     }
@@ -1063,7 +1063,7 @@ async function handleInput(
     state.transcriptScrollOffset = 0
     pushTranscriptEntry(state, {
       kind: 'assistant',
-      body: `Session forked from tip. Now in session ${newId}. Original preserved.`,
+      body: `Session forked from tip. Now in session ${forkResult.sessionId}. Original preserved.`,
     })
     return false
   }
@@ -1348,6 +1348,8 @@ async function handleInput(
     const toolCallUuidByToolUseId = new Map<string, string>()
     let anchorUuid: string | null = null
     let lastUserMessageUuid: string | null = null
+    // User message was persisted at line ~1133; activeTipUuid is now userMsgUuid
+    lastUserMessageUuid = args.dagState.activeTipUuid
     let newTipUuid: string | null = args.dagState.activeTipUuid
 
     for (const planEntry of turnPlan) {

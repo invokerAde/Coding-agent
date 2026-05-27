@@ -225,11 +225,11 @@ describe('DAG fork as tip branch', () => {
       message: makeAssistantMsg('Source reply'),
     })
 
-    const forkId = await forkSession(TEST_CWD, sourceId)
-    assert.ok(forkId, 'forkSession should return a new session ID')
+    const forkResult = await forkSession(TEST_CWD, sourceId)
+    assert.ok(forkResult, 'forkSession should return a new session ID')
 
     // Read the fork file — should have minimal content (fork meta + title only)
-    const forkFilePath = sessionFilePath(TEST_CWD, forkId!)
+    const forkFilePath = sessionFilePath(TEST_CWD, forkResult!.sessionId)
     const { readFile } = await import('node:fs/promises')
     const forkContent = await readFile(forkFilePath, 'utf8')
     const forkLines = forkContent.trim().split('\n').filter(Boolean)
@@ -264,11 +264,11 @@ describe('DAG fork as tip branch', () => {
     })
 
     // Fork from this tip
-    const forkId = await forkSession(TEST_CWD, sourceId)
-    assert.ok(forkId)
+    const forkResult = await forkSession(TEST_CWD, sourceId)
+    assert.ok(forkResult)
 
     // Load the fork — should see ancestor messages from source
-    const forkLoaded = await loadSession(TEST_CWD, forkId!)
+    const forkLoaded = await loadSession(TEST_CWD, forkResult!.sessionId)
     assert.equal(forkLoaded.ok, true)
     if (!forkLoaded.ok) throw new Error('unreachable')
 
@@ -295,8 +295,8 @@ describe('DAG fork as tip branch', () => {
       role: 'user', message: makeUserMsg('Common ancestor'),
     })
 
-    const forkId = await forkSession(TEST_CWD, sourceId)
-    assert.ok(forkId)
+    const forkResult = await forkSession(TEST_CWD, sourceId)
+    assert.ok(forkResult)
 
     // Append to source
     await appendMessageEntry(TEST_CWD, sourceId, {
@@ -305,7 +305,7 @@ describe('DAG fork as tip branch', () => {
     })
 
     // Append to fork
-    await appendMessageEntry(TEST_CWD, forkId!, {
+    await appendMessageEntry(TEST_CWD, forkResult!.sessionId, {
       parentUuid: null, turnId: generateTurnId(),
       role: 'user', message: makeUserMsg('Fork-only message'),
     })
@@ -318,7 +318,7 @@ describe('DAG fork as tip branch', () => {
     assert.ok(!srcContents.includes('Fork-only message'))
 
     // Fork should NOT have source-only reply (source-only reply added AFTER fork)
-    const forkReloaded = await loadSession(TEST_CWD, forkId!)
+    const forkReloaded = await loadSession(TEST_CWD, forkResult!.sessionId)
     assert.equal(forkReloaded.ok, true)
     if (!forkReloaded.ok) throw new Error('unreachable')
     const forkContents = forkReloaded.messages.map(m => (m as { content?: string }).content)

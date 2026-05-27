@@ -14,6 +14,7 @@ import type {
   ChatMessage,
   CircuitBreakerState,
   EnvStatePayload,
+  ForkResult,
   ForkRootMeta,
   MessageEntryRole,
   MessageEntry,
@@ -667,7 +668,19 @@ export async function loadSession(
     }
 
     const { tipUuid, midTurnContinuation } = findActiveTip(index)
-    const trunk = traceTrunk(index, tipUuid)
+
+    // For fork sessions with no local messages, use fork source tip instead
+    let effectiveTipUuid = tipUuid
+    if (isForkSession && forkStateMeta) {
+      const localMessageCount = index.orderedEntries.filter(
+        e => e.entryKind === 'message',
+      ).length
+      if (localMessageCount === 0) {
+        effectiveTipUuid = (forkStateMeta.payload.forkSourceTipUuid as string) ?? tipUuid
+      }
+    }
+
+    const trunk = traceTrunk(index, effectiveTipUuid)
     const stitched = stitchSiblings(trunk, index)
 
     const messages: ChatMessage[] = []
@@ -700,7 +713,7 @@ export async function loadSession(
     return {
       ok: true,
       messages: allMessages,
-      tipUuid,
+      tipUuid: effectiveTipUuid,
       latestMetadata: extractLatestMetadata(index),
       circuitBreakerState,
       resumeStats: {
@@ -969,7 +982,7 @@ export async function reAppendSessionMetadata(
 export async function forkSession(
   cwd: string,
   sessionId: string,
-): Promise<string | null> {
+): Promise<ForkResult | null> {
   // Verify source session exists and is loadable
   const loaded = await loadSession(cwd, sessionId)
   if (!loaded.ok || loaded.messages.length === 0) return null
@@ -1019,7 +1032,12 @@ export async function forkSession(
     payload: { title: forkTitle },
   })
 
-  return newId
+  return {
+    sessionId: newId,
+    forkSourceSessionId: sessionId,
+    forkSourceTipUuid: loaded.tipUuid,
+    rootLogicalParentUuid: loaded.tipUuid,
+  }
 }
 
 /**
