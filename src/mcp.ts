@@ -5,7 +5,7 @@ import path from 'node:path'
 import { z } from 'zod'
 import { readMcpTokensFile } from './config.js'
 import type { McpServerConfig } from './config.js'
-import type { ToolDefinition, ToolResult } from './tool.js'
+import type { OperationalCapability, ToolDefinition, ToolResult } from './tool.js'
 import { getErrorCode } from './utils/errors.js'
 
 type JsonRpcMessage = {
@@ -973,11 +973,39 @@ class StreamableHttpMcpClient {
   }
 }
 
+function buildMcpSearchHints(
+  serverName: string,
+  descriptor: { name: string; description?: string },
+): string[] {
+  const hints: string[] = []
+  // Add server name parts
+  for (const part of serverName.toLowerCase().split(/[_\-\s]+/)) {
+    if (part.length > 1) hints.push(part)
+  }
+  // Add tool name parts
+  for (const part of descriptor.name.toLowerCase().split(/[_\-\s]+/)) {
+    if (part.length > 1 && !hints.includes(part)) hints.push(part)
+  }
+  // Add description keywords
+  if (descriptor.description) {
+    const descTokens = descriptor.description
+      .toLowerCase()
+      .replace(/[^a-z0-9_\-\s]/g, ' ')
+      .split(/\s+/)
+      .filter(t => t.length > 3)
+    for (const t of descTokens) {
+      if (!hints.includes(t)) hints.push(t)
+    }
+  }
+  return hints.slice(0, 8)
+}
+
 export async function createMcpBackedTools(args: {
   cwd: string
   mcpServers: Record<string, McpServerConfig>
 }): Promise<{
   tools: ToolDefinition<unknown>[]
+  capabilities: OperationalCapability[]
   servers: McpServerSummary[]
   dispose: () => Promise<void>
 }> {
@@ -986,6 +1014,7 @@ export async function createMcpBackedTools(args: {
   const clients: McpClientLike[] = []
   const clientsByServer = new Map<string, McpClientLike>()
   const tools: ToolDefinition<unknown>[] = []
+  const capabilities: OperationalCapability[] = []
   const servers: McpServerSummary[] = []
   let hasPublishedResources = false
   let hasPublishedPrompts = false
@@ -1073,6 +1102,23 @@ export async function createMcpBackedTools(args: {
           async run(input) {
             return client.callTool(descriptor.name, input)
           },
+        })
+        capabilities.push({
+          id: wrappedName,
+          name: wrappedName,
+          source: 'mcp' as const,
+          kind: 'mcp' as const,
+          searchHints: buildMcpSearchHints(serverName, descriptor),
+          deferPolicy: 'deferred' as const,
+          isEnabled: true,
+          priority: 50,
+          inputSchema,
+          description: descriptor.description?.trim() ||
+            `Call MCP tool ${descriptor.name} from server ${serverName}.`,
+          schema: z.unknown(),
+          run: async (input: unknown) => client.callTool(descriptor.name, input),
+          mcpServer: serverName,
+          mcpToolName: descriptor.name,
         })
       }
 
@@ -1269,6 +1315,7 @@ export async function createMcpBackedTools(args: {
 
   return {
     tools,
+    capabilities,
     servers,
     async dispose() {
       await Promise.all(clients.map(client => client.close()))
