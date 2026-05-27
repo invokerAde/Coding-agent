@@ -750,6 +750,13 @@ async function resumeSession(
     latestMetadata: loaded.latestMetadata,
   }
 
+  await reAppendSessionMetadata(args.cwd, sessionId, {
+    latestTip: loaded.tipUuid,
+    lastActiveTurn: args.dagState.activeTurnId,
+    breaker: loaded.circuitBreakerState,
+    envState: { cwd: args.cwd, model: args.runtime?.model },
+  })
+
   if (loaded.circuitBreakerState) {
     args.circuitBreaker = new CircuitBreakerStore(loaded.circuitBreakerState)
   }
@@ -861,6 +868,12 @@ async function handleInput(
         )
         args.dagState.activeTipUuid = firstNewUuid
         args.dagState.compactLogicalParentUuid = logicalParentUuid
+        await reAppendSessionMetadata(args.cwd, args.sessionId, {
+          latestTip: firstNewUuid,
+          lastActiveTurn: args.dagState.activeTurnId,
+          breaker: args.circuitBreaker.getState(),
+          envState: { cwd: args.cwd, model: args.runtime?.model },
+        })
         args.sessionMessages.length = 0
         args.sessionMessages.push(...result.messages)
         args.alreadySavedCount = args.sessionMessages.length - 1
@@ -930,6 +943,14 @@ async function handleInput(
       return false
     }
     const ok = await renameSession(args.cwd, args.sessionId, newName)
+    if (ok) {
+      await reAppendSessionMetadata(args.cwd, args.sessionId, {
+        latestTip: args.dagState.activeTipUuid,
+        lastActiveTurn: args.dagState.activeTurnId,
+        breaker: args.circuitBreaker.getState(),
+        envState: { cwd: args.cwd, model: args.runtime?.model },
+      })
+    }
     pushTranscriptEntry(state, {
       kind: 'assistant',
       body: ok ? `Session renamed to "${newName}".` : 'No active session to rename.',
@@ -1158,6 +1179,12 @@ async function handleInput(
         )
         args.dagState.activeTipUuid = firstNewUuid
         args.dagState.compactLogicalParentUuid = logicalParentUuid
+        await reAppendSessionMetadata(args.cwd, args.sessionId, {
+          latestTip: firstNewUuid,
+          lastActiveTurn: args.dagState.activeTurnId,
+          breaker: args.circuitBreaker.getState(),
+          envState: { cwd: args.cwd, model: args.runtime?.model },
+        })
         if (result.breakerJustOpened) {
           await appendBreakerEvent(args.cwd, args.sessionId, 'compact_circuit_breaker_opened')
           args.circuitBreaker.acknowledgeEdge()
@@ -1517,6 +1544,15 @@ export async function runTtyApp(args: TtyAppArgs): Promise<void> {
       showCursor()
       exitAlternateScreen()
       process.stdin.pause()
+      reAppendSessionMetadata(permissionArgs.cwd, permissionArgs.sessionId, {
+        latestTip: permissionArgs.dagState.activeTipUuid,
+        lastActiveTurn: permissionArgs.dagState.activeTurnId,
+        breaker: permissionArgs.circuitBreaker.getState(),
+        envState: {
+          cwd: permissionArgs.cwd,
+          model: permissionArgs.runtime?.model,
+        },
+      }).catch(() => {}) // Fire-and-forget, don't block exit
       process.stdout.write(`Session ${permissionArgs.sessionId} saved. To resume: minicode --resume ${permissionArgs.sessionId}\n`)
     }
 
