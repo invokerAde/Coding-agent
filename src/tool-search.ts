@@ -25,10 +25,14 @@ const STOP_WORDS = new Set([
 ])
 
 function tokenize(text: string): string[] {
-  return text
-    .toLowerCase()
-    .replace(/[^a-z0-9_\-+\s]/g, ' ')
-    .split(/\s+/)
+  // Lowercase first, then split on CamelCase boundaries, separators, and whitespace
+  const lower = text.toLowerCase()
+  // Insert spaces before CamelCase transitions: "listFiles" → "list files"
+  const withCamelSpaces = lower.replace(/([a-z])([A-Z])/g, '$1 $2')
+  // Split on common separators: _, -, ., whitespace
+  return withCamelSpaces
+    .replace(/[^a-z0-9_\-+.\s]/g, ' ')
+    .split(/[_\-.|\s]+/)
     .filter(t => t.length > 0 && !STOP_WORDS.has(t))
 }
 
@@ -121,6 +125,11 @@ export function searchCapabilities(
     }
     if (missingMandatory) continue
 
+    // Kind-based weighting: MCP and plugin deferred capabilities get score boost
+    let kindMultiplier = 1.0
+    if (cap.kind === 'mcp') kindMultiplier = 1.2
+    else if (cap.kind === 'skill') kindMultiplier = 1.1
+
     let score = 0
     const hitReasons: string[] = []
 
@@ -170,6 +179,8 @@ export function searchCapabilities(
       score += descHits * 1
       hitReasons.push(`desc:${descHits}`)
     }
+
+    score = Math.round(score * kindMultiplier)
 
     if (score > 0) {
       results.push({ capability: cap, score, hitReasons })
