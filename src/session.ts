@@ -389,7 +389,7 @@ const RESUME_TAIL_SCAN_BYTES = 64 * 1024
  *
  * Returns boundary location info so that phase 2 (loadSession) can start
  * parsing only from the boundary onward. If no boundary is found,
- * startLineIndex=0 signals full-file recovery.
+ * startByteOffset=0 signals full-file recovery.
  */
 async function scanResumeBoundary(filePath: string): Promise<{
   foundBoundary: boolean
@@ -708,11 +708,18 @@ export async function loadSession(
     const filePath = sessionFilePath(cwd, sessionId)
 
     // Phase 1: locate compact boundary via tail scan
-    const { foundBoundary, startLineIndex, usedFallback } = await scanResumeBoundary(filePath)
+    const { foundBoundary, startByteOffset, usedFallback } = await scanResumeBoundary(filePath)
 
-    // Phase 2: read full file, parse only from boundary onward
-    const content = await readFile(filePath, 'utf8')
-    const lines = content.trim().split('\n').filter(Boolean)
+    // Phase 2: read from boundary byte offset to EOF, parse only those bytes
+    const fileStats = await stat(filePath)
+    const readSize = fileStats.size - startByteOffset
+    const fd = await open(filePath, 'r')
+    const buf = Buffer.alloc(readSize)
+    await fd.read(buf, 0, readSize, startByteOffset)
+    await fd.close()
+
+    const rawText = buf.toString('utf8')
+    const lines = rawText.split('\n').filter(l => l.trim().length > 0)
 
     if (lines.length === 0) return { ok: false, reason: 'empty' }
 
@@ -720,12 +727,12 @@ export async function loadSession(
       return { ok: false, reason: 'legacy_unavailable' }
     }
 
-    // Only parse entries from startLineIndex onward
+    // Parse all lines from boundary onward
     const allEntries: SessionEntry[] = []
-    for (let i = startLineIndex; i < lines.length; i++) {
-      const entry = parseEntry(lines[i]!)
+    for (const rawLine of lines) {
+      const entry = parseEntry(rawLine)
       if (!entry) {
-        if (hasLegacyEvents([lines[i]!])) {
+        if (hasLegacyEvents([rawLine])) {
           return { ok: false, reason: 'legacy_unavailable' }
         }
         continue
