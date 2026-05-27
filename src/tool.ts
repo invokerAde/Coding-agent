@@ -226,6 +226,11 @@ export class ToolRegistry {
     return this.activatedIds.has(id)
   }
 
+  /** Get all activated capability IDs for compileVisibleTools context */
+  getActivatedCapabilityIds(): string[] {
+    return [...this.activatedIds]
+  }
+
   /** Get activated skill instruction prompts for context injection */
   getActivatedSkillPrompts(): string[] {
     const prompts: string[] = []
