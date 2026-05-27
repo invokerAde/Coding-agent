@@ -2,7 +2,7 @@ import type { McpServerConfig, RuntimeConfig } from '../config.js'
 import type { McpServerSummary } from '../mcp.js'
 import type { OperationalCapability, ToolContext, ToolResult } from '../tool.js'
 import { createMcpBackedTools } from '../mcp.js'
-import { discoverSkills, skillToCapability } from '../skills.js'
+import { discoverLoadedSkills, skillToCapability } from '../skills.js'
 import { ToolRegistry } from '../tool.js'
 import { askUserTool } from './ask-user.js'
 import { editFileTool } from './edit-file.js'
@@ -50,7 +50,7 @@ export async function createDefaultToolRegistry(args: {
   cwd: string
   runtime: RuntimeConfig | null
 }): Promise<ToolRegistry> {
-  const skills = await discoverSkills(args.cwd)
+  const skills = await discoverLoadedSkills(args.cwd)
   const mcpServers = args.runtime?.mcpServers ?? {}
 
   // Create registry with native tools as the initial ToolDefinition set
@@ -112,7 +112,7 @@ export async function createDefaultToolRegistry(args: {
   registry.addTools([searchTool])
 
   // Register skills as deferred capabilities
-  const skillCapabilities = skills.map(s => skillToCapability(s))
+  const skillCapabilities = skills.map(s => skillToCapability({ ...s, content: s.content }))
   registry.registerDeferredCapabilities(skillCapabilities)
 
   return registry

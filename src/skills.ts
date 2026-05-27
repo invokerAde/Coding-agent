@@ -311,6 +311,25 @@ export async function discoverSkills(cwd: string): Promise<SkillSummary[]> {
   }))
 }
 
+/**
+ * Like discoverSkills but preserves full SKILL.md content for instructionPrompt injection.
+ * Use this when registering skill capabilities so activation can inject the full prompt.
+ */
+export async function discoverLoadedSkills(cwd: string): Promise<LoadedSkill[]> {
+  const byName = new Map<string, LoadedSkill>()
+
+  for (const root of getSkillRoots(cwd)) {
+    const skills = await listSkillDirs(root)
+    for (const skill of skills) {
+      if (!byName.has(skill.name)) {
+        byName.set(skill.name, skill)
+      }
+    }
+  }
+
+  return [...byName.values()]
+}
+
 export async function loadSkill(
   cwd: string,
   name: string,
