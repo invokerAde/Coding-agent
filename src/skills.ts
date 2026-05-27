@@ -330,7 +330,8 @@ export async function discoverLoadedSkills(cwd: string): Promise<LoadedSkill[]> 
   return [...byName.values()]
 }
 
-export async function loadSkill(
+/** Internal helper for skill discovery. Do NOT register as a model tool. */
+async function loadSkill(
   cwd: string,
   name: string,
 ): Promise<LoadedSkill | null> {
