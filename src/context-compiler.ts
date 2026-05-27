@@ -131,5 +131,5 @@ export function compileContextRuntime(
     { name: 'L4 Conversational Array', layer: 4, tokensEstimate: l4Estimate, contentSummary: `${sessionMessages.length} session messages` },
   ]
 
-  return { system, l1StaticLedger: l1, l2DynamicEnvironment: l2, messages, sections, compactionScope: 'L4-only' }
+  return { system, l1StaticLedger: l1, l2DynamicEnvironment: l2, messages, sections, compactionScope: 'L4-only', turnId: '' }
 }

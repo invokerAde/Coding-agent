@@ -69,6 +69,82 @@ export type ChatMessage =
       placeholderFor: string
     } & MessageIdentity)
 
+// ── DAG Session Persistence Types ──
+
+export type MessageEntryRole =
+  | 'user'
+  | 'assistant'
+  | 'thinking'
+  | 'progress'
+  | 'tool_call'
+  | 'tool_result'
+  | 'system'
+
+export type MessageEntry = {
+  entryKind: 'message'
+  uuid: string
+  sessionId: string
+  cwd: string
+  timestamp: string
+  parentUuid: string | null
+  logicalParentUuid?: string | null
+  turnId: string
+  role: MessageEntryRole
+  message: ChatMessage
+  isCompactBoundary?: boolean
+}
+
+export type MetaType =
+  | 'title'
+  | 'tag'
+  | 'env_state'
+  | 'summary'
+  | 'session_state'
+
+export type MetadataEntry = {
+  entryKind: 'meta'
+  uuid: string
+  sessionId: string
+  cwd: string
+  timestamp: string
+  parentUuid: string | null
+  metaType: MetaType
+  payload: Record<string, unknown>
+}
+
+export type SessionEntry = MessageEntry | MetadataEntry
+
+export type DagSessionState = {
+  activeTipUuid: string | null
+  activeTurnId: string
+  currentSessionId: string
+  compactLogicalParentUuid: string | null
+  latestMetadata: {
+    title?: string
+    tags?: string[]
+    envState?: Record<string, unknown>
+    summary?: string
+    sessionState?: {
+      latestTip?: string
+      lastActiveTurn?: string
+      breaker?: CircuitBreakerState
+    }
+  }
+}
+
+export type DagResumeResult = {
+  messages: ChatMessage[]
+  tipUuid: string
+  latestMetadata: DagSessionState['latestMetadata']
+  circuitBreakerState?: CircuitBreakerState
+  resumeStats?: {
+    totalNodes: number
+    trunkLength: number
+    stitchedSiblings: number
+    midTurnContinuation: boolean
+  }
+}
+
 export type ToolCall = {
   id: string
   toolName: string
@@ -118,6 +194,7 @@ export type CompiledContextRuntime = {
   messages: ChatMessage[]
   sections: ContextSection[]
   compactionScope: 'L4-only'
+  turnId: string
 }
 
 // ── Unified Budget & Trigger Types ──
@@ -204,5 +281,15 @@ export type AutoCompactPipelineResult = {
   ptlRecoveryAttempts: number
   circuitBreakerState: CircuitBreakerState
   breakerJustOpened: boolean
+}
+
+export type SessionMeta = {
+  id: string
+  title: string | undefined
+  tags: string[]
+  summary: string | undefined
+  messageCount: number
+  updatedAt: number
+  legacy: boolean
 }
 
