@@ -20,7 +20,9 @@ import type {
   SessionEntry,
   DagSessionState,
   DagResumeResult,
+  SessionMeta,
 } from './types.js'
+export type { SessionMeta }
 import type { AutoCompactPipelineResult } from './compact/auto-compact-pipeline.js'
 
 // ── DAG Session Persistence Utilities ──
@@ -247,26 +249,6 @@ function unwrapMessage(event: SessionEvent): ChatMessage | null {
   return null
 }
 
-function extractTitleFromEvents(lines: string[]): string | undefined {
-  let renameTitle: string | undefined
-  for (const line of lines) {
-    const event = parseEvent(line)
-    if (event?.type === 'rename' && typeof event.title === 'string') {
-      renameTitle = event.title
-    }
-  }
-  if (renameTitle) return renameTitle
-
-  for (const line of lines) {
-    const event = parseEvent(line)
-    if (!event || event.type !== 'user') continue
-    const content = (event.message as { content?: unknown } | null)?.content
-    if (typeof content !== 'string' || !content.trim()) continue
-    const text = content.trim()
-    return text.length > MAX_TITLE_LENGTH ? text.slice(0, MAX_TITLE_LENGTH) + '...' : text
-  }
-  return undefined
-}
 
 function hasLegacyEvents(lines: string[]): boolean {
   for (const line of lines) {
@@ -901,12 +883,118 @@ export async function clearSession(
   }
 }
 
-export type SessionMeta = {
-  id: string
-  title: string | undefined
-  messageCount: number
-  updatedAt: number
+const HEAD_SCAN_BYTES = 64 * 1024  // 64KB
+const TAIL_SCAN_BYTES = 64 * 1024
+
+async function scanSessionHead(filePath: string): Promise<{
+  initialPrompt?: string
   legacy: boolean
+}> {
+  try {
+    const stats = await stat(filePath)
+    const readSize = Math.min(stats.size, HEAD_SCAN_BYTES)
+    const { open } = await import('node:fs/promises')
+    const fd = await open(filePath, 'r')
+    const buf = Buffer.alloc(readSize)
+    await fd.read(buf, 0, readSize, 0)
+    await fd.close()
+
+    const text = buf.toString('utf8')
+    const lines = text.trim().split('\n').filter(Boolean)
+
+    let legacy = false
+    let initialPrompt: string | undefined
+
+    for (const line of lines) {
+      const entry = parseEntry(line)
+      if (!entry) {
+        try {
+          const parsed = JSON.parse(line) as { type?: string }
+          if (
+            parsed.type &&
+            ['compact_boundary', 'snip', 'collapse', 'summary'].includes(
+              parsed.type,
+            )
+          ) {
+            legacy = true
+          }
+        } catch { /* skip */ }
+        continue
+      }
+      if (
+        entry.entryKind === 'message' &&
+        (entry as MessageEntry).role === 'user' &&
+        !initialPrompt
+      ) {
+        const msg = (entry as MessageEntry).message as { content?: unknown }
+        const content = typeof msg.content === 'string' ? msg.content : ''
+        if (content.trim()) {
+          initialPrompt = content.trim().slice(0, MAX_TITLE_LENGTH)
+        }
+      }
+    }
+
+    return { initialPrompt, legacy }
+  } catch {
+    return { legacy: false }
+  }
+}
+
+async function scanSessionTail(
+  filePath: string,
+): Promise<{
+  title?: string
+  tags: string[]
+  summary?: string
+  updatedAt: number
+  messageCount: number
+}> {
+  try {
+    const stats = await stat(filePath)
+    const readSize = Math.min(stats.size, TAIL_SCAN_BYTES)
+    const offset = Math.max(0, stats.size - readSize)
+    const { open } = await import('node:fs/promises')
+    const fd = await open(filePath, 'r')
+    const buf = Buffer.alloc(readSize)
+    await fd.read(buf, 0, readSize, offset)
+    await fd.close()
+
+    const text = buf.toString('utf8')
+    const allLines = text.trim().split('\n').filter(Boolean)
+    const lines = offset === 0 ? allLines : allLines.slice(1)
+
+    let title: string | undefined
+    const tags: string[] = []
+    let summary: string | undefined
+    let messageCount = 0
+
+    for (const line of lines) {
+      const entry = parseEntry(line)
+      if (!entry) {
+        messageCount++
+        continue
+      }
+      messageCount++
+      if (entry.entryKind === 'meta') {
+        const meta = entry as MetadataEntry
+        switch (meta.metaType) {
+          case 'title':
+            title = meta.payload.title as string | undefined
+            break
+          case 'tag':
+            tags.push(...((meta.payload.tags as string[]) ?? []))
+            break
+          case 'summary':
+            summary = meta.payload.text as string | undefined
+            break
+        }
+      }
+    }
+
+    return { title, tags, summary, updatedAt: stats.mtime.getTime(), messageCount }
+  } catch {
+    return { tags: [], updatedAt: 0, messageCount: 0 }
+  }
 }
 
 export async function listSessions(cwd: string): Promise<SessionMeta[]> {
@@ -925,18 +1013,19 @@ export async function listSessions(cwd: string): Promise<SessionMeta[]> {
     const id = name.slice(0, -'.jsonl'.length)
     const filePath = path.join(dir, name)
     try {
-      const stats = await stat(filePath)
-      const content = await readFile(filePath, 'utf8')
-      const lines = content.trim().split('\n').filter(Boolean)
-      const title = extractTitleFromEvents(lines)
-      const legacy = hasLegacyEvents(lines)
+      const [head, tail] = await Promise.all([
+        scanSessionHead(filePath),
+        scanSessionTail(filePath),
+      ])
 
       results.push({
         id,
-        title,
-        messageCount: lines.length,
-        updatedAt: stats.mtime.getTime(),
-        legacy,
+        title: tail.title ?? head.initialPrompt,
+        tags: tail.tags,
+        summary: tail.summary,
+        messageCount: tail.messageCount,
+        updatedAt: tail.updatedAt,
+        legacy: head.legacy,
       })
     } catch {
       // skip unreadable files
@@ -953,21 +1042,17 @@ export async function renameSession(
   newTitle: string,
 ): Promise<boolean> {
   try {
-    await readFile(sessionFilePath(cwd, sessionId))
+    await stat(sessionFilePath(cwd, sessionId))
   } catch {
     return false
   }
 
-  const event = JSON.stringify({
-    type: 'rename',
-    title: newTitle,
-    uuid: randomUUID(),
-    timestamp: new Date().toISOString(),
-    sessionId,
-    cwd,
+  const lastUuid = await readLastEntryUuid(sessionFilePath(cwd, sessionId))
+  await appendMetadataEntry(cwd, sessionId, {
+    parentUuid: lastUuid,
+    metaType: 'title',
+    payload: { title: newTitle },
   })
-  await mkdir(projectDir(cwd), { recursive: true })
-  await appendFile(sessionFilePath(cwd, sessionId), event + '\n', 'utf8')
   return true
 }
 
@@ -979,21 +1064,73 @@ export async function forkSession(
   if (!loaded.ok || loaded.messages.length === 0) return null
 
   const newId = randomUUID().slice(0, 8)
-  await saveSession(cwd, newId, [{ role: 'system', content: '' }, ...loaded.messages])
+  const dir = projectDir(cwd)
+  const filePath = sessionFilePath(cwd, newId)
+  await mkdir(dir, { recursive: true })
 
-  const allSessions = await listSessions(cwd)
-  const source = allSessions.find(s => s.id === sessionId)
-  const baseTitle = source?.title ?? 'session'
-  const forkPrefix = baseTitle + '_fork'
-  const existingForkNums = allSessions
+  // Fork metadata entry — records the fork source tip
+  const forkMetaEntry: MetadataEntry = {
+    entryKind: 'meta',
+    uuid: generateEntryUuid(),
+    sessionId: newId,
+    cwd,
+    timestamp: new Date().toISOString(),
+    parentUuid: null,
+    metaType: 'session_state',
+    payload: {
+      forkSourceSessionId: sessionId,
+      forkSourceTipUuid: loaded.tipUuid,
+      forkTimestamp: new Date().toISOString(),
+    },
+  }
+
+  // Message entries — copy all loaded messages into new DAG file
+  const lines: string[] = [serializeEntry(forkMetaEntry)]
+  let prevUuid: string | null = forkMetaEntry.uuid
+
+  for (const msg of loaded.messages) {
+    const role: MessageEntryRole =
+      msg.role === 'user' ? 'user' :
+      msg.role === 'assistant' ? 'assistant' :
+      msg.role === 'assistant_tool_call' ? 'tool_call' :
+      msg.role === 'tool_result' ? 'tool_result' :
+      msg.role === 'assistant_progress' ? 'progress' :
+      msg.role === 'assistant_thinking' ? 'thinking' :
+      'user'
+
+    const entry = createMessageEntry({
+      sessionId: newId,
+      cwd,
+      parentUuid: prevUuid,
+      turnId: generateTurnId(),
+      role,
+      message: msg,
+    })
+    lines.push(serializeEntry(entry))
+    prevUuid = entry.uuid
+  }
+
+  await appendFile(filePath, lines.join('\n') + '\n', 'utf8')
+
+  // Auto-name the fork
+  const sourceTitle = loaded.latestMetadata.title ?? 'session'
+  const sessions = await listSessions(cwd)
+  const forkPrefix = sourceTitle + '_fork'
+  const nums = sessions
     .filter(s => s.title?.startsWith(forkPrefix))
     .map(s => {
       const num = s.title!.slice(forkPrefix.length)
       return parseInt(num, 10)
     })
     .filter(n => !isNaN(n))
-  const nextNum = existingForkNums.length > 0 ? Math.max(...existingForkNums) + 1 : 1
-  await renameSession(cwd, newId, `${baseTitle}_fork${nextNum}`)
+  const nextNum = nums.length > 0 ? Math.max(...nums) + 1 : 1
+  const forkTitle = `${sourceTitle}_fork${nextNum}`
+
+  await appendMetadataEntry(cwd, newId, {
+    parentUuid: prevUuid,
+    metaType: 'title',
+    payload: { title: forkTitle },
+  })
 
   return newId
 }
