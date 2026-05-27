@@ -18,17 +18,19 @@ import {
 import { compileContextRuntime, type CompilerDeps } from './context-compiler.js'
 import { discoverInstructionFiles, loadEphemeralKnowledge, type EphemeralKnowledgeBlock } from './memory.js'
 import {
-  saveSession,
   loadSession,
   clearSession,
   listSessions,
   renameSession,
-  appendCompactionEvents,
+  appendCompactionEntries,
   appendBreakerEvent,
+  appendMessageEntry,
+  appendMetadataEntry,
   loadTranscript,
   forkSession,
   cleanupExpiredSessions,
   listAllProjects,
+  generateTurnId,
 } from './session.js'
 import type { SessionMeta, ProjectMeta } from './session.js'
 import { spawn } from 'node:child_process'
@@ -58,7 +60,7 @@ import {
 } from './ui.js'
 import type { RuntimeConfig } from './config.js'
 import type { ToolRegistry } from './tool.js'
-import type { ChatMessage, ModelAdapter } from './types.js'
+import type { ChatMessage, ModelAdapter, DagSessionState } from './types.js'
 import type { ContextStats } from './utils/token-estimator.js'
 import { computeContextStatsFromRuntime } from './utils/token-estimator.js'
 import {
@@ -82,6 +84,7 @@ type TtyAppArgs = {
   alreadySavedCount: number
   resumeTarget?: string | 'picker'
   circuitBreaker: CircuitBreakerStore
+  dagState: DagSessionState
 }
 
 type PendingApproval = {
@@ -730,16 +733,24 @@ async function resumeSession(
   args: TtyAppArgs,
   state: ScreenState,
   sessionId: string,
-  loaded: ChatMessage[],
-  circuitBreakerState?: import('./types.js').CircuitBreakerState,
+  loaded: Awaited<ReturnType<typeof loadSession>> & { ok: true },
 ): Promise<void> {
   args.sessionId = sessionId
   await refreshSystemPrompt(args)
   args.sessionMessages.length = 0
-  args.sessionMessages.push(...loaded)
+  args.sessionMessages.push(...loaded.messages)
 
-  if (circuitBreakerState) {
-    args.circuitBreaker = new CircuitBreakerStore(circuitBreakerState)
+  // Set DAG state from resume result
+  args.dagState = {
+    activeTipUuid: loaded.tipUuid,
+    activeTurnId: generateTurnId(),
+    currentSessionId: sessionId,
+    compactLogicalParentUuid: null,
+    latestMetadata: loaded.latestMetadata,
+  }
+
+  if (loaded.circuitBreakerState) {
+    args.circuitBreaker = new CircuitBreakerStore(loaded.circuitBreakerState)
   }
   state.transcript = []
   const persistedTranscript = await loadTranscript(args.cwd, sessionId)
@@ -748,7 +759,7 @@ async function resumeSession(
       pushTranscriptEntry(state, entry)
     }
   } else {
-    for (const msg of loaded) {
+    for (const msg of loaded.messages) {
       if (msg.role === 'user') {
         pushTranscriptEntry(state, { kind: 'user', body: msg.content })
       } else if (msg.role === 'assistant') {
@@ -770,9 +781,9 @@ async function resumeSession(
   }
   pushTranscriptEntry(state, {
     kind: 'assistant',
-    body: `Session ${sessionId} resumed (${loaded.length} messages loaded).`,
+    body: `Session ${sessionId} resumed (${loaded.messages.length} messages loaded).`,
   })
-  args.alreadySavedCount = loaded.length
+  args.alreadySavedCount = loaded.messages.length
   state.transcriptScrollOffset = 0
 }
 
@@ -824,11 +835,15 @@ async function handleInput(
         args.circuitBreaker,
       )
       if (result) {
-        await appendCompactionEvents(
+        const { firstNewUuid, logicalParentUuid } = await appendCompactionEntries(
           args.cwd,
           args.sessionId,
           result,
+          args.dagState.activeTipUuid,
+          args.dagState.activeTurnId,
         )
+        args.dagState.activeTipUuid = firstNewUuid
+        args.dagState.compactLogicalParentUuid = logicalParentUuid
         args.sessionMessages.length = 0
         args.sessionMessages.push(...result.messages)
         args.alreadySavedCount = args.sessionMessages.length - 1
@@ -948,7 +963,7 @@ async function handleInput(
         })
         return false
       }
-      await resumeSession(args, state, selectedId, loaded.messages, loaded.circuitBreakerState)
+      await resumeSession(args, state, selectedId, loaded)
       return false
     }
 
@@ -963,7 +978,7 @@ async function handleInput(
       })
       return false
     }
-    await resumeSession(args, state, sessionIdArg, loaded.messages, loaded.circuitBreakerState)
+    await resumeSession(args, state, sessionIdArg, loaded)
     return false
   }
 
@@ -971,6 +986,13 @@ async function handleInput(
     args.sessionId = crypto.randomUUID().slice(0, 8)
     args.alreadySavedCount = 0
     args.circuitBreaker = new CircuitBreakerStore()
+    args.dagState = {
+      activeTipUuid: null,
+      activeTurnId: generateTurnId(),
+      currentSessionId: args.sessionId,
+      compactLogicalParentUuid: null,
+      latestMetadata: {},
+    }
     state.transcript = []
     args.sessionMessages.length = 0
     await refreshSystemPrompt(args)
@@ -992,12 +1014,18 @@ async function handleInput(
       return false
     }
     args.sessionId = newId
-    args.alreadySavedCount = args.sessionMessages.length - 1
+    args.dagState = {
+      activeTipUuid: null,
+      activeTurnId: generateTurnId(),
+      currentSessionId: newId,
+      compactLogicalParentUuid: null,
+      latestMetadata: {},
+    }
     args.circuitBreaker = new CircuitBreakerStore()
     state.transcriptScrollOffset = 0
     pushTranscriptEntry(state, {
       kind: 'assistant',
-      body: `Session forked. Now in session ${newId}. Original session preserved.`,
+      body: `Session forked from tip. Now in session ${newId}. Original preserved.`,
     })
     return false
   }
@@ -1057,6 +1085,15 @@ async function handleInput(
   }
 
   args.sessionMessages.push({ role: 'user', content: input })
+  // Persist user message to session log
+  appendMessageEntry(args.cwd, args.sessionId, {
+    parentUuid: args.dagState.activeTipUuid,
+    turnId: args.dagState.activeTurnId,
+    role: 'user',
+    message: { role: 'user', content: input },
+  }).then(newUuid => {
+    args.dagState.activeTipUuid = newUuid
+  }).catch(() => {})
   pushTranscriptEntry(state, {
     kind: 'user',
     body: input,
@@ -1096,11 +1133,15 @@ async function handleInput(
           kind: 'assistant',
           body: `Context compressed: ${result.removedCount} messages summarized. ${savedPct}% reduction (${savedTokens >= 1000 ? `${Math.round(savedTokens / 1000)}K` : savedTokens} tokens saved).${result.ptlRecoveryAttempts > 0 ? ` PTL retries: ${result.ptlRecoveryAttempts}.` : ''}`,
         })
-        await appendCompactionEvents(
+        const { firstNewUuid, logicalParentUuid } = await appendCompactionEntries(
           args.cwd,
           args.sessionId,
           result,
+          args.dagState.activeTipUuid,
+          args.dagState.activeTurnId,
         )
+        args.dagState.activeTipUuid = firstNewUuid
+        args.dagState.compactLogicalParentUuid = logicalParentUuid
         if (result.breakerJustOpened) {
           await appendBreakerEvent(args.cwd, args.sessionId, 'compact_circuit_breaker_opened')
           args.circuitBreaker.acknowledgeEdge()
@@ -1258,8 +1299,20 @@ async function handleInput(
     })
     args.sessionMessages.length = 0
     args.sessionMessages.push(...nextResult.sessionMessages)
-    await saveSession(args.cwd, args.sessionId, args.sessionMessages, args.alreadySavedCount)
-    args.alreadySavedCount = args.sessionMessages.length - 1
+
+    // Persist each turn message as a DAG entry
+    let parentUuid = args.dagState.activeTipUuid
+    for (const tm of nextResult.turnMessages) {
+      const newUuid = await appendMessageEntry(args.cwd, args.sessionId, {
+        parentUuid,
+        turnId: nextResult.turnId,
+        role: tm.role,
+        message: tm.message,
+      })
+      parentUuid = newUuid
+    }
+    args.dagState.activeTipUuid = parentUuid
+    args.dagState.activeTurnId = nextResult.turnId
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     args.sessionMessages.push({

@@ -9,7 +9,7 @@ import {
   tryHandleLocalCommand,
 } from './cli-commands.js'
 import { loadRuntimeConfig, type RuntimeConfig } from './config.js'
-import { forkSession } from './session.js'
+import { forkSession, generateTurnId } from './session.js'
 import { maybeHandleManagementCommand } from './manage-cli.js'
 import { summarizeMcpServers } from './mcp-status.js'
 import { MockModelAdapter } from './mock-model.js'
@@ -146,6 +146,13 @@ async function main(): Promise<void> {
         alreadySavedCount: 0,
         resumeTarget: resolvedResumeTarget,
         circuitBreaker: new CircuitBreakerStore(),
+        dagState: {
+          activeTipUuid: null,
+          activeTurnId: generateTurnId(),
+          currentSessionId: sessionId,
+          compactLogicalParentUuid: null,
+          latestMetadata: {},
+        },
       })
       return
     }
