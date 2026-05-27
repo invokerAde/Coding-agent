@@ -391,7 +391,7 @@ const RESUME_TAIL_SCAN_BYTES = 64 * 1024
  * parsing only from the boundary onward. If no boundary is found,
  * startByteOffset=0 signals full-file recovery.
  */
-async function scanResumeBoundary(filePath: string): Promise<{
+export async function scanResumeBoundary(filePath: string): Promise<{
   foundBoundary: boolean
   startByteOffset: number
   usedFallback: boolean
