@@ -511,7 +511,7 @@ function stitchSiblings(
       for (const sibling of siblings) {
         result.push(sibling)
       }
-    } else if (!stitchedTurns.has(turnId)) {
+    } else {
       result.push(entry)
     }
   }
