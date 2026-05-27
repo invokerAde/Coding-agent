@@ -13,7 +13,6 @@ export function buildStaticLedger(): string {
     'If you need user clarification, call the ask_user tool with one concise question and wait for the user reply. Do not ask clarifying questions as plain assistant text.',
     'Do not choose subjective preferences such as colors, visual style, copy tone, or naming unless the user explicitly told you to decide yourself.',
     'When using read_file, pay attention to the header fields. If it says TRUNCATED: yes, continue reading with a larger offset before concluding that the file itself is cut off.',
-    'If the user names a skill or clearly asks for a workflow that matches a listed skill, call load_skill before following it.',
     'Structured response protocol:',
     '- When you are still working and will continue with more tool calls, start your text with <progress>.',
     '- Only when the task is actually complete and you are ready to hand control back, start your text with <final>.',
