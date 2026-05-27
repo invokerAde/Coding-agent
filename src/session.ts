@@ -1048,12 +1048,59 @@ async function loadForkAncestors(
     forkTimestamp: (payload.forkTimestamp as string) ?? '',
   }
 
-  // Load the source session to get shared ancestor messages
+  // Load source session entries directly and trace ancestors up to fork point
   try {
-    const sourceLoaded = await loadSession(cwd, forkSourceSessionId)
-    if (!sourceLoaded.ok) return { ancestorMessages: [], forkRootMeta: rootMeta }
+    const sourceFilePath = sessionFilePath(cwd, forkSourceSessionId)
+    const sourceContent = await readFile(sourceFilePath, 'utf8')
+    const sourceLines = sourceContent.trim().split('\n').filter(Boolean)
 
-    return { ancestorMessages: sourceLoaded.messages, forkRootMeta: rootMeta }
+    if (sourceLines.length === 0) return { ancestorMessages: [], forkRootMeta: rootMeta }
+
+    if (hasLegacyEvents(sourceLines)) {
+      return { ancestorMessages: [], forkRootMeta: rootMeta }
+    }
+
+    // Scan for compact boundary in source (tail-first)
+    let sourceBoundaryIndex = 0
+    for (let i = sourceLines.length - 1; i >= 0; i--) {
+      const entry = parseEntry(sourceLines[i]!)
+      if (
+        entry?.entryKind === 'message' &&
+        (entry as MessageEntry).isCompactBoundary &&
+        entry.parentUuid === null
+      ) {
+        sourceBoundaryIndex = i
+        break
+      }
+    }
+
+    const sourceEntries: SessionEntry[] = []
+    for (const line of sourceLines) {
+      const entry = parseEntry(line)
+      if (entry) sourceEntries.push(entry)
+    }
+
+    if (sourceEntries.length === 0) return { ancestorMessages: [], forkRootMeta: rootMeta }
+
+    const sourceIndex = buildDagIndex(sourceEntries, sourceBoundaryIndex)
+
+    // Trace the trunk from the fork point (not the current tip of the source)
+    const ancestorTrunk = traceTrunk(sourceIndex, forkSourceTipUuid)
+    const ancestorStitched = stitchSiblings(ancestorTrunk, sourceIndex)
+
+    const ancestorMessages: ChatMessage[] = []
+    for (const entry of ancestorStitched) {
+      if (entry.entryKind === 'message') {
+        const msgEntry = entry as MessageEntry
+        if (msgEntry.role === 'system') continue
+        ancestorMessages.push({
+          ...msgEntry.message,
+          id: msgEntry.uuid,
+        } as ChatMessage)
+      }
+    }
+
+    return { ancestorMessages, forkRootMeta: rootMeta }
   } catch {
     return { ancestorMessages: [], forkRootMeta: rootMeta }
   }

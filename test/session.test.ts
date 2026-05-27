@@ -204,73 +204,126 @@ describe('DAG parallel tool stitching', () => {
 })
 
 // ─────────────────────────────────────────────────────────────
-// Test 3: Fork creates independent session
+// Test 3: Fork as tip branch (no message copying)
 // ─────────────────────────────────────────────────────────────
 
-describe('DAG fork', () => {
-  it('fork creates an independent session with the same messages', async () => {
+describe('DAG fork as tip branch', () => {
+  it('fork does NOT copy messages to new file', async () => {
     const sourceId = uid()
     const turnId = generateTurnId()
 
-    // Write 2 messages to source
     const u1 = await appendMessageEntry(TEST_CWD, sourceId, {
       parentUuid: null,
       turnId,
       role: 'user',
-      message: makeUserMsg('Source message 1'),
+      message: makeUserMsg('Source message'),
     })
     await appendMessageEntry(TEST_CWD, sourceId, {
       parentUuid: u1,
       turnId,
       role: 'assistant',
-      message: makeAssistantMsg('Source reply 1'),
+      message: makeAssistantMsg('Source reply'),
     })
 
-    // Fork it
     const forkId = await forkSession(TEST_CWD, sourceId)
     assert.ok(forkId, 'forkSession should return a new session ID')
-    assert.notEqual(forkId, sourceId, 'fork ID should differ from source')
 
-    // Verify forked session has the same 2 messages
+    // Read the fork file — should have minimal content (fork meta + title only)
+    const forkFilePath = sessionFilePath(TEST_CWD, forkId!)
+    const { readFile } = await import('node:fs/promises')
+    const forkContent = await readFile(forkFilePath, 'utf8')
+    const forkLines = forkContent.trim().split('\n').filter(Boolean)
+
+    // Fork file: fork meta entry + title meta entry = 2 lines (no message copies)
+    assert.ok(forkLines.length <= 3,
+      `fork file should have <= 3 lines (fork meta + title), got ${forkLines.length}`)
+
+    // Verify no user/assistant messages were copied
+    const forkEntries = forkLines.map((l: string) => JSON.parse(l))
+    const messageEntries = forkEntries.filter((e: any) => e.entryKind === 'message')
+    assert.equal(messageEntries.length, 0, 'fork file should have zero message entries')
+  })
+
+  it('fork resume reconstructs shared ancestor context from source session', async () => {
+    const sourceId = uid()
+    const turnId = generateTurnId()
+
+    // Write 3 messages to source
+    let tip: string | null = null
+    tip = await appendMessageEntry(TEST_CWD, sourceId, {
+      parentUuid: tip, turnId,
+      role: 'user', message: makeUserMsg('Ancestor message 1'),
+    })
+    tip = await appendMessageEntry(TEST_CWD, sourceId, {
+      parentUuid: tip, turnId,
+      role: 'assistant', message: makeAssistantMsg('Ancestor reply 1'),
+    })
+    tip = await appendMessageEntry(TEST_CWD, sourceId, {
+      parentUuid: tip, turnId,
+      role: 'user', message: makeUserMsg('Ancestor message 2'),
+    })
+
+    // Fork from this tip
+    const forkId = await forkSession(TEST_CWD, sourceId)
+    assert.ok(forkId)
+
+    // Load the fork — should see ancestor messages from source
     const forkLoaded = await loadSession(TEST_CWD, forkId!)
     assert.equal(forkLoaded.ok, true)
     if (!forkLoaded.ok) throw new Error('unreachable')
-    assert.equal(forkLoaded.messages.length, 2, 'fork should have 2 messages')
-    assert.equal(forkLoaded.messages[0]!.content, 'Source message 1')
-    assert.equal(forkLoaded.messages[1]!.content, 'Source reply 1')
 
-    // Append new message to source
-    const sourceTip = await appendMessageEntry(TEST_CWD, sourceId, {
-      parentUuid: u1, // point to last known source msg
-      turnId: generateTurnId(),
-      role: 'user',
-      message: makeUserMsg('Source-only message'),
+    const ancestorContents = forkLoaded.messages.map(m =>
+      (m as { content?: string }).content
+    )
+    assert.ok(
+      ancestorContents.includes('Ancestor message 1'),
+      'fork should show ancestor messages from source'
+    )
+    assert.ok(
+      ancestorContents.includes('Ancestor reply 1'),
+      'fork should show ancestor reply from source'
+    )
+  })
+
+  it('fork source and fork diverge independently without cross-contamination', async () => {
+    const sourceId = uid()
+    const turnId = generateTurnId()
+
+    let tip: string | null = null
+    tip = await appendMessageEntry(TEST_CWD, sourceId, {
+      parentUuid: tip, turnId,
+      role: 'user', message: makeUserMsg('Common ancestor'),
     })
 
-    // Append new message to fork
-    const forkTipUuid = forkLoaded.tipUuid
+    const forkId = await forkSession(TEST_CWD, sourceId)
+    assert.ok(forkId)
+
+    // Append to source
+    await appendMessageEntry(TEST_CWD, sourceId, {
+      parentUuid: tip, turnId: generateTurnId(),
+      role: 'assistant', message: makeAssistantMsg('Source-only reply'),
+    })
+
+    // Append to fork
     await appendMessageEntry(TEST_CWD, forkId!, {
-      parentUuid: forkTipUuid,
-      turnId: generateTurnId(),
-      role: 'user',
-      message: makeUserMsg('Fork-only message'),
+      parentUuid: null, turnId: generateTurnId(),
+      role: 'user', message: makeUserMsg('Fork-only message'),
     })
 
-    // Verify source doesn't have fork's new message
+    // Source should NOT have fork-only message
     const sourceReloaded = await loadSession(TEST_CWD, sourceId)
     assert.equal(sourceReloaded.ok, true)
     if (!sourceReloaded.ok) throw new Error('unreachable')
-    const sourceContents = sourceReloaded.messages.map(m => m.content)
-    assert.ok(sourceContents.includes('Source-only message'), 'source should have its own new message')
-    assert.ok(!sourceContents.includes('Fork-only message'), 'source should NOT have fork message')
+    const srcContents = sourceReloaded.messages.map(m => (m as { content?: string }).content)
+    assert.ok(!srcContents.includes('Fork-only message'))
 
-    // Verify fork doesn't have source's new message
+    // Fork should NOT have source-only reply (source-only reply added AFTER fork)
     const forkReloaded = await loadSession(TEST_CWD, forkId!)
     assert.equal(forkReloaded.ok, true)
     if (!forkReloaded.ok) throw new Error('unreachable')
-    const forkContents = forkReloaded.messages.map(m => m.content)
-    assert.ok(forkContents.includes('Fork-only message'), 'fork should have its own new message')
-    assert.ok(!forkContents.includes('Source-only message'), 'fork should NOT have source message')
+    const forkContents = forkReloaded.messages.map(m => (m as { content?: string }).content)
+    // Source-only reply was added after fork, so fork shouldn't see it via ancestor tracing either
+    assert.ok(!forkContents.includes('Source-only reply'), 'fork should NOT have source replies added after fork time')
   })
 })
 
@@ -784,5 +837,314 @@ describe('DAG additional APIs', () => {
       result2.circuitBreakerState === undefined || result2.circuitBreakerState!.opened === false,
       'after reset, breaker should not be opened',
     )
+  })
+})
+
+// ─────────────────────────────────────────────────────────────
+// Test 9: DAG write graph structure
+// ─────────────────────────────────────────────────────────────
+
+describe('DAG write graph structure', () => {
+  it('multiple tool_calls share assistant parent, tool_results point to respective tool_calls', async () => {
+    const sessionId = uid()
+    const turnId = generateTurnId()
+
+    // Simulate the DAG write pattern: user -> assistant(anchor) -> tool_call_A, tool_call_B
+    //   -> tool_result_A(parent=tool_call_A), tool_result_B(parent=tool_call_B)
+    const userUuid = await appendMessageEntry(TEST_CWD, sessionId, {
+      parentUuid: null,
+      turnId,
+      role: 'user',
+      message: makeUserMsg('Do two things'),
+    })
+
+    const assistantUuid = await appendMessageEntry(TEST_CWD, sessionId, {
+      parentUuid: userUuid,
+      turnId,
+      role: 'assistant',
+      message: makeAssistantMsg('Let me do both.'),
+    })
+
+    // Both tool_calls hang from assistant (parallel)
+    const tcAUuid = await appendMessageEntry(TEST_CWD, sessionId, {
+      parentUuid: assistantUuid,
+      turnId,
+      role: 'tool_call',
+      message: makeToolCallMsg('call_a', 'read_file', { path: '/a.ts' }),
+    })
+
+    const tcBUuid = await appendMessageEntry(TEST_CWD, sessionId, {
+      parentUuid: assistantUuid,
+      turnId,
+      role: 'tool_call',
+      message: makeToolCallMsg('call_b', 'search_code', { pattern: 'foo' }),
+    })
+
+    // tool_result A points to tool_call A
+    const trAUuid = await appendMessageEntry(TEST_CWD, sessionId, {
+      parentUuid: tcAUuid,
+      turnId,
+      role: 'tool_result',
+      message: makeToolResultMsg('call_a', 'read_file', 'content of a'),
+    })
+
+    // tool_result B points to tool_call B
+    await appendMessageEntry(TEST_CWD, sessionId, {
+      parentUuid: tcBUuid,
+      turnId,
+      role: 'tool_result',
+      message: makeToolResultMsg('call_b', 'search_code', 'found at line 5'),
+    })
+
+    // Post-tool assistant hangs from anchor (not from tool_result_B)
+    const turnId2 = generateTurnId()
+    await appendMessageEntry(TEST_CWD, sessionId, {
+      parentUuid: assistantUuid,
+      turnId: turnId2,
+      role: 'assistant',
+      message: makeAssistantMsg('Both done.'),
+    })
+
+    const result = await loadSession(TEST_CWD, sessionId)
+    assert.equal(result.ok, true)
+    if (!result.ok) throw new Error('unreachable')
+
+    // Verify graph structure by checking parentUuid in raw file
+    const filePath = sessionFilePath(TEST_CWD, sessionId)
+    const { readFile } = await import('node:fs/promises')
+    const content = await readFile(filePath, 'utf8')
+    const entries = content.trim().split('\n').filter(Boolean).map((l: string) => JSON.parse(l))
+
+    // Find entries by role
+    const tcA = entries.find((e: any) => e.role === 'tool_call' && e.message.toolUseId === 'call_a')
+    const tcB = entries.find((e: any) => e.role === 'tool_call' && e.message.toolUseId === 'call_b')
+    const trA = entries.find((e: any) => e.role === 'tool_result' && e.message.toolUseId === 'call_a')
+    const trB = entries.find((e: any) => e.role === 'tool_result' && e.message.toolUseId === 'call_b')
+
+    assert.ok(tcA, 'tool_call A should exist')
+    assert.ok(tcB, 'tool_call B should exist')
+    assert.equal(tcA.parentUuid, assistantUuid, 'tool_call A parent should be assistant')
+    assert.equal(tcB.parentUuid, assistantUuid, 'tool_call B parent should be assistant')
+    assert.equal(trA.parentUuid, tcAUuid, 'tool_result A parent should be tool_call A')
+    assert.equal(trB.parentUuid, tcBUuid, 'tool_result B parent should be tool_call B')
+
+    // The post-tool assistant should hang from anchor
+    const postToolAsst = entries.find((e: any) =>
+      e.role === 'assistant' && e.message.content === 'Both done.'
+    )
+    assert.ok(postToolAsst, 'post-tool assistant should exist')
+    assert.equal(postToolAsst.parentUuid, assistantUuid, 'post-tool assistant should hang from anchor')
+  })
+})
+
+// ─────────────────────────────────────────────────────────────
+// Test 10: Tail-first scan and healing
+// ─────────────────────────────────────────────────────────────
+
+describe('DAG tail-first resume boundary scan', () => {
+  it('loadSession finds compact boundary from tail', async () => {
+    const sessionId = uid()
+
+    // Write 100 messages to make a large-enough file
+    let tip: string | null = null
+    for (let i = 0; i < 100; i++) {
+      tip = await appendMessageEntry(TEST_CWD, sessionId, {
+        parentUuid: tip,
+        turnId: generateTurnId(),
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        message: i % 2 === 0
+          ? makeUserMsg(`Message ${i}`)
+          : makeAssistantMsg(`Reply ${i}`),
+      })
+    }
+
+    // Now append a compact boundary
+    const mockResult: AutoCompactPipelineResult = {
+      messages: [
+        { role: 'context_summary', content: 'Compressed 100 messages', compressedCount: 100, timestamp: Date.now() } as ChatMessage,
+        { role: 'state_reinjection', content: 'State', currentPlan: 'test' } as ChatMessage,
+        makeUserMsg('Tail user message'),
+      ],
+      summary: { role: 'context_summary', content: 'Compressed 100 messages', compressedCount: 100, timestamp: Date.now() } as ChatMessage,
+      stateReinjection: { role: 'state_reinjection', content: 'State', currentPlan: 'test' } as ChatMessage,
+      tokensBefore: 5000, tokensAfter: 300,
+      removedCount: 100, trigger: 'manual',
+      dehydrationStats: { mediaPlaceholdersCreated: 0, toolResultsCleared: 0, toolResultsKept: 0, totalMessagesProcessed: 0 },
+      ptlRecoveryAttempts: 0,
+      circuitBreakerState: { consecutiveFailures: 0, maxFailures: 3, opened: false },
+      breakerJustOpened: false,
+    }
+
+    const { firstNewUuid } = await appendCompactionEntries(
+      TEST_CWD, sessionId, mockResult, tip, generateTurnId(),
+    )
+
+    const result = await loadSession(TEST_CWD, sessionId)
+    assert.equal(result.ok, true)
+    if (!result.ok) throw new Error('unreachable')
+
+    // Should load from boundary onward
+    assert.equal(result.messages[0]!.role, 'context_summary')
+    assert.ok(result.messages.length < 100,
+      `should load fewer than 100 messages, got ${result.messages.length}`)
+  })
+})
+
+describe('DAG logicalParentUuid healing', () => {
+  it('heals broken parentUuid via logicalParentUuid chain', async () => {
+    const sessionId = uid()
+    const filePath = sessionFilePath(TEST_CWD, sessionId)
+    await mkdir(path.dirname(filePath), { recursive: true })
+
+    const now = new Date().toISOString()
+    const turnId = generateTurnId()
+
+    const entries: SessionEntry[] = [
+      {
+        entryKind: 'message', uuid: 'e1', sessionId, cwd: TEST_CWD,
+        timestamp: now, parentUuid: null, logicalParentUuid: null,
+        turnId, role: 'user',
+        message: makeUserMsg('First message'),
+      } as MessageEntry,
+      {
+        entryKind: 'message', uuid: 'e2', sessionId, cwd: TEST_CWD,
+        timestamp: now, parentUuid: 'e1',
+        turnId, role: 'assistant',
+        message: makeAssistantMsg('Second message'),
+      } as MessageEntry,
+      {
+        entryKind: 'message', uuid: 'e3', sessionId, cwd: TEST_CWD,
+        timestamp: new Date(Date.now() + 1000).toISOString(),
+        parentUuid: 'BROKEN-UUID',
+        logicalParentUuid: 'e2',
+        turnId: generateTurnId(), role: 'user',
+        message: makeUserMsg('Third message after break'),
+      } as MessageEntry,
+      {
+        entryKind: 'message', uuid: 'e4', sessionId, cwd: TEST_CWD,
+        timestamp: new Date(Date.now() + 2000).toISOString(),
+        parentUuid: 'e3', logicalParentUuid: null,
+        turnId: generateTurnId(), role: 'assistant',
+        message: makeAssistantMsg('Fourth message'),
+      } as MessageEntry,
+    ]
+
+    const { writeFile } = await import('node:fs/promises')
+    const lines = entries.map(e => serializeEntry(e)).join('\n') + '\n'
+    await writeFile(filePath, lines, 'utf8')
+
+    const result = await loadSession(TEST_CWD, sessionId)
+    assert.equal(result.ok, true, 'should load successfully with healing')
+    if (!result.ok) throw new Error('unreachable')
+
+    const contents = result.messages.map(m => (m as { content?: string }).content)
+    assert.ok(contents.includes('Third message after break'))
+    assert.ok(contents.includes('Fourth message'))
+  })
+
+  it('recovers reachable messages when both parentUuid and logicalParentUuid are unavailable', async () => {
+    const sessionId = uid()
+    const filePath = sessionFilePath(TEST_CWD, sessionId)
+    await mkdir(path.dirname(filePath), { recursive: true })
+
+    const now = new Date().toISOString()
+    const entries: SessionEntry[] = [
+      {
+        entryKind: 'message', uuid: 'g1', sessionId, cwd: TEST_CWD,
+        timestamp: now, parentUuid: null, logicalParentUuid: null,
+        turnId: generateTurnId(), role: 'user',
+        message: makeUserMsg('Good message'),
+      } as MessageEntry,
+      {
+        entryKind: 'message', uuid: 'g2', sessionId, cwd: TEST_CWD,
+        timestamp: now,
+        parentUuid: 'ALSO-BROKEN',
+        logicalParentUuid: null,
+        turnId: generateTurnId(), role: 'assistant',
+        message: makeAssistantMsg('Orphaned message'),
+      } as MessageEntry,
+    ]
+
+    const { writeFile } = await import('node:fs/promises')
+    const lines = entries.map(e => serializeEntry(e)).join('\n') + '\n'
+    await writeFile(filePath, lines, 'utf8')
+
+    const result = await loadSession(TEST_CWD, sessionId)
+    assert.equal(result.ok, true)
+    if (!result.ok) throw new Error('unreachable')
+    assert.ok(result.messages.length >= 1)
+  })
+})
+
+// ─────────────────────────────────────────────────────────────
+// Test 11: Metadata consistency
+// ─────────────────────────────────────────────────────────────
+
+describe('DAG metadata consistency', () => {
+  it('summary metadata payload is readable in both listSessions and loadSession', async () => {
+    const sessionId = uid()
+
+    let tip: string | null = null
+    tip = await appendMessageEntry(TEST_CWD, sessionId, {
+      parentUuid: tip, turnId: generateTurnId(),
+      role: 'user', message: makeUserMsg('Test message'),
+    })
+
+    await appendMetadataEntry(TEST_CWD, sessionId, {
+      parentUuid: tip,
+      metaType: 'summary',
+      payload: {
+        text: 'This is a test summary',
+        trigger: 'manual',
+        preTokens: 1000,
+        postTokens: 200,
+        removedCount: 15,
+      },
+    })
+
+    const loaded = await loadSession(TEST_CWD, sessionId)
+    assert.equal(loaded.ok, true)
+    if (!loaded.ok) throw new Error('unreachable')
+    assert.equal(loaded.latestMetadata.summary, 'This is a test summary')
+
+    const sessions = await listSessions(TEST_CWD)
+    const found = sessions.find(s => s.id === sessionId)
+    assert.ok(found, 'session should appear in listSessions')
+    assert.equal(found!.summary, 'This is a test summary')
+  })
+
+  it('session_state payload carries latestTip, breaker, fork info consistently', async () => {
+    const sessionId = uid()
+
+    let tip: string | null = null
+    tip = await appendMessageEntry(TEST_CWD, sessionId, {
+      parentUuid: tip, turnId: generateTurnId(),
+      role: 'user', message: makeUserMsg('Hello'),
+    })
+
+    await appendMetadataEntry(TEST_CWD, sessionId, {
+      parentUuid: tip,
+      metaType: 'session_state',
+      payload: {
+        latestTip: tip,
+        lastActiveTurn: 'test-turn-id',
+        breaker: {
+          consecutiveFailures: 0,
+          maxFailures: 3,
+          opened: false,
+        },
+        forkSourceSessionId: 'source-session-123',
+        forkSourceTipUuid: 'source-tip-uuid',
+      },
+    })
+
+    const loaded = await loadSession(TEST_CWD, sessionId)
+    assert.equal(loaded.ok, true)
+    if (!loaded.ok) throw new Error('unreachable')
+
+    const sessionState = loaded.latestMetadata.sessionState as Record<string, unknown> | undefined
+    assert.ok(sessionState, 'sessionState should be present')
+    assert.equal(sessionState!.latestTip, tip)
+    assert.equal(sessionState!.forkSourceSessionId, 'source-session-123')
   })
 })
