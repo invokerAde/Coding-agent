@@ -4,7 +4,7 @@ import type {
   ModelAdapter,
   ProviderThinkingBlock,
   ProviderUsage,
-  MessageEntryRole,
+  TurnEntryPlan,
 } from './types.js'
 import type { PermissionManager } from './permissions.js'
 import { compileContextRuntime, toContextBudgetInput, type CompilerDeps } from './context-compiler.js'
@@ -116,7 +116,7 @@ export async function runAgentTurn(args: {
     sessionMessages: ChatMessage[]
     runtime: CompiledContextRuntime
     turnId: string
-    turnMessages: Array<{ role: MessageEntryRole; message: ChatMessage }>
+    turnPlan: TurnEntryPlan[]
   }> {
   const maxSteps = args.maxSteps
   const modelName = args.modelName ?? ''
@@ -126,7 +126,8 @@ export async function runAgentTurn(args: {
   let toolErrorCount = 0
   let sawToolResultThisTurn = false
   let compactedThisTurn = false
-  const turnMessages: Array<{ role: MessageEntryRole; message: ChatMessage }> = []
+  const turnPlan: TurnEntryPlan[] = []
+  let anchorSet = false
   const contentReplacementState =
     args.contentReplacementState ?? createContentReplacementState()
   const turnId = generateTurnId()
@@ -134,14 +135,14 @@ export async function runAgentTurn(args: {
   const pushContinuationPrompt = (content: string) => {
     const msg: ChatMessage = { role: 'user', content }
     sessionMessages = [...sessionMessages, msg]
-    turnMessages.push({ role: 'user', message: msg })
+    turnPlan.push({ kind: 'user', message: msg, parentRef: 'anchor' })
   }
 
   const appendThinkingBlocks = (blocks: ProviderThinkingBlock[] | undefined) => {
     if (!blocks || blocks.length === 0) return
     const msg: ChatMessage = { role: 'assistant_thinking', blocks }
     sessionMessages = [...sessionMessages, msg]
-    turnMessages.push({ role: 'thinking', message: msg })
+    turnPlan.push({ kind: 'thinking', message: msg, parentRef: 'anchor' })
   }
 
   const compileCurrent = (): CompiledContextRuntime => {
@@ -308,6 +309,14 @@ export async function runAgentTurn(args: {
 
         args.onAssistantMessage?.(fallbackContent)
         appendThinkingBlocks(next.thinkingBlocks)
+        if (!anchorSet) {
+          turnPlan.push({
+            kind: 'assistant',
+            message: { role: 'assistant', content: fallbackContent },
+            parentRef: 'lastUserMessage',
+            isAnchor: true,
+          })
+        }
         return {
           sessionMessages: [
             ...sessionMessages,
@@ -318,7 +327,7 @@ export async function runAgentTurn(args: {
           ],
           runtime: compileCurrent(),
           turnId,
-          turnMessages,
+          turnPlan,
         }
       }
 
@@ -331,16 +340,20 @@ export async function runAgentTurn(args: {
         ...sessionMessages,
         withProviderUsage(assistantMessage, next.usage),
       ]
-      turnMessages.push({
-        role: 'assistant' as MessageEntryRole,
+      const isAnchor = !anchorSet
+      if (isAnchor) anchorSet = true
+      turnPlan.push({
+        kind: 'assistant',
         message: withProviderUsage(assistantMessage, next.usage) as ChatMessage,
+        parentRef: isAnchor ? 'lastUserMessage' : 'anchor',
+        isAnchor,
       })
 
       if (!isEmpty) {
         args.onAssistantMessage?.(next.content)
       }
 
-      return { sessionMessages: withAssistant, runtime: compileCurrent(), turnId, turnMessages }
+      return { sessionMessages: withAssistant, runtime: compileCurrent(), turnId, turnPlan }
     }
 
     appendThinkingBlocks(next.thinkingBlocks)
@@ -352,9 +365,10 @@ export async function runAgentTurn(args: {
           ...sessionMessages,
           withProviderUsage({ role: 'assistant_progress', content: next.content }, next.usage),
         ]
-        turnMessages.push({
-          role: 'progress' as MessageEntryRole,
+        turnPlan.push({
+          kind: 'progress',
           message: withProviderUsage({ role: 'assistant_progress', content: next.content }, next.usage) as ChatMessage,
+          parentRef: 'anchor',
         })
         pushContinuationPrompt(
           'Continue immediately from your <progress> update with concrete tool calls, code changes, or an explicit <final> answer only if the task is complete.',
@@ -372,7 +386,7 @@ export async function runAgentTurn(args: {
     }
 
     if ((next.calls?.length ?? 0) === 0 && next.content && next.contentKind !== 'progress') {
-      return { sessionMessages, runtime: compileCurrent(), turnId, turnMessages }
+      return { sessionMessages, runtime: compileCurrent(), turnId, turnPlan }
     }
 
     const executedToolResults: Array<{
@@ -441,20 +455,23 @@ export async function runAgentTurn(args: {
     ]
 
     for (const entry of executedToolResults) {
-      turnMessages.push({
-        role: 'tool_call' as MessageEntryRole,
+      turnPlan.push({
+        kind: 'tool_call',
         message: {
           role: 'assistant_tool_call',
           toolUseId: entry.call.id,
           toolName: entry.call.toolName,
           input: entry.call.input,
         },
+        parentRef: 'anchor',
       })
     }
     for (const tr of toolResults) {
-      turnMessages.push({
-        role: 'tool_result' as MessageEntryRole,
-        message: tr as ChatMessage,
+      const trMsg = tr as ChatMessage
+      turnPlan.push({
+        kind: 'tool_result',
+        message: trMsg,
+        parentRef: { toolUseId: (trMsg as { toolUseId: string }).toolUseId },
       })
     }
 
@@ -471,7 +488,7 @@ export async function runAgentTurn(args: {
             },
           ]
         }
-        return { sessionMessages, runtime: compileCurrent(), turnId, turnMessages }
+        return { sessionMessages, runtime: compileCurrent(), turnId, turnPlan }
     }
   }
 
@@ -487,6 +504,6 @@ export async function runAgentTurn(args: {
     ],
     runtime: compileCurrent(),
     turnId,
-    turnMessages,
+    turnPlan,
   }
 }
