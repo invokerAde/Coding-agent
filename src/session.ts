@@ -371,6 +371,7 @@ export async function appendBreakerEvent(
 /**
  * Write compaction events using the new event model.
  * Writes context_compacted, state_reinjected, context_summary_message, and tail events to the session log.
+ * @deprecated Use appendCompactionEntries() instead.
  */
 export async function appendCompactionEvents(
   cwd: string,
@@ -461,10 +462,147 @@ export async function appendCompactionEvents(
   await appendFile(filePath, allLines.join('\n') + '\n', 'utf8')
 }
 
+/**
+ * Write compaction entries using the DAG append-log model.
+ * Creates metadata summary, context_summary message (physical truncation),
+ * state_reinjection message, retained L4 tail messages, and dehydration stat entries.
+ */
+export async function appendCompactionEntries(
+  cwd: string,
+  sessionId: string,
+  result: AutoCompactPipelineResult,
+  preCompactTipUuid: string | null,
+  newTurnId: string,
+): Promise<{ firstNewUuid: string; logicalParentUuid: string }> {
+  const dir = projectDir(cwd)
+  const filePath = sessionFilePath(cwd, sessionId)
+  await mkdir(dir, { recursive: true })
+
+  const logicalParentUuid = preCompactTipUuid ?? ''
+
+  // 1. Metadata: summary entry
+  const summaryMetaUuid = generateEntryUuid()
+  const summaryMetaEntry: MetadataEntry = {
+    entryKind: 'meta',
+    uuid: summaryMetaUuid,
+    sessionId,
+    cwd,
+    timestamp: new Date().toISOString(),
+    parentUuid: preCompactTipUuid,
+    metaType: 'summary',
+    payload: {
+      trigger: result.trigger,
+      preTokens: result.tokensBefore,
+      postTokens: result.tokensAfter,
+      removedCount: result.removedCount,
+    },
+  }
+
+  // 2. context_summary message entry — parentUuid=null (physical truncation)
+  const summaryMsgUuid = generateEntryUuid()
+  const summaryMsgEntry: MessageEntry = {
+    entryKind: 'message',
+    uuid: summaryMsgUuid,
+    sessionId,
+    cwd,
+    timestamp: new Date().toISOString(),
+    parentUuid: null,  // Physical chain break
+    logicalParentUuid: preCompactTipUuid, // Logical continuity
+    turnId: newTurnId,
+    role: 'user' as MessageEntryRole,
+    message: result.summary,
+    isCompactBoundary: true,
+  }
+
+  // 3. state_reinjection message entry
+  const reinjectionUuid = generateEntryUuid()
+  const reinjectionEntry: MessageEntry = {
+    entryKind: 'message',
+    uuid: reinjectionUuid,
+    sessionId,
+    cwd,
+    timestamp: new Date().toISOString(),
+    parentUuid: summaryMsgUuid,
+    logicalParentUuid: preCompactTipUuid,
+    turnId: newTurnId,
+    role: 'user' as MessageEntryRole,
+    message: result.stateReinjection,
+  }
+
+  const allLines: string[] = [
+    serializeEntry(summaryMetaEntry),
+    serializeEntry(summaryMsgEntry),
+    serializeEntry(reinjectionEntry),
+  ]
+  let prevUuid = reinjectionUuid
+
+  // 4. Retained L4 tail messages
+  const retainedTail = result.messages.slice(2)
+  for (const msg of retainedTail) {
+    const uuid = generateEntryUuid()
+    const msgEntry: MessageEntry = {
+      entryKind: 'message',
+      uuid,
+      sessionId,
+      cwd,
+      timestamp: new Date().toISOString(),
+      parentUuid: prevUuid,
+      logicalParentUuid: preCompactTipUuid,
+      turnId: newTurnId,
+      role: 'user' as MessageEntryRole,
+      message: msg,
+    }
+    allLines.push(serializeEntry(msgEntry))
+    prevUuid = uuid
+  }
+
+  // 5. Dehydration stats as metadata entries
+  for (let i = 0; i < result.dehydrationStats.toolResultsCleared; i++) {
+    const uuid = generateEntryUuid()
+    const entry: MetadataEntry = {
+      entryKind: 'meta',
+      uuid,
+      sessionId,
+      cwd,
+      timestamp: new Date().toISOString(),
+      parentUuid: prevUuid,
+      metaType: 'session_state',
+      payload: { event: 'tool_result_cleared' },
+    }
+    allLines.push(serializeEntry(entry))
+    prevUuid = uuid
+  }
+  for (let i = 0; i < result.dehydrationStats.mediaPlaceholdersCreated; i++) {
+    const uuid = generateEntryUuid()
+    const entry: MetadataEntry = {
+      entryKind: 'meta',
+      uuid,
+      sessionId,
+      cwd,
+      timestamp: new Date().toISOString(),
+      parentUuid: prevUuid,
+      metaType: 'session_state',
+      payload: { event: 'dehydrated_placeholder' },
+    }
+    allLines.push(serializeEntry(entry))
+    prevUuid = uuid
+  }
+
+  await appendFile(filePath, allLines.join('\n') + '\n', 'utf8')
+  return { firstNewUuid: summaryMsgUuid, logicalParentUuid }
+}
+
 // ── LoadSessionResult ──
 
 export type LoadSessionResult =
-  | { ok: true; messages: ChatMessage[]; circuitBreakerState?: CircuitBreakerState }
+  | {
+      ok: true
+      messages: ChatMessage[]
+      tipUuid: string
+      latestMetadata: DagSessionState['latestMetadata']
+      circuitBreakerState?: CircuitBreakerState
+      resumeStats?: DagResumeResult['resumeStats']
+    }
   | { ok: false; reason: 'not_found' | 'legacy_unavailable' | 'empty' }
 
 export function recoverCircuitBreakerState(events: SessionEvent[]): CircuitBreakerState | undefined {
@@ -486,6 +624,187 @@ export function recoverCircuitBreakerState(events: SessionEvent[]): CircuitBreak
   return undefined
 }
 
+// ── DAG Index Types ──
+
+type DagIndex = {
+  nodeById: Map<string, SessionEntry>
+  childrenByParent: Map<string, SessionEntry[]>
+  turnBuckets: Map<string, SessionEntry[]>
+  latestMetaByType: Map<MetaType, MetadataEntry>
+  orderedEntries: SessionEntry[]
+}
+
+// ── DAG Recovery Pipeline Helpers ──
+
+function findCompactBoundary(entries: SessionEntry[]): number {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]!
+    if (
+      entry.entryKind === 'message' &&
+      entry.isCompactBoundary &&
+      entry.parentUuid === null
+    ) {
+      return i
+    }
+  }
+  return 0
+}
+
+function buildDagIndex(entries: SessionEntry[], startIndex: number): DagIndex {
+  const nodeById = new Map<string, SessionEntry>()
+  const childrenByParent = new Map<string, SessionEntry[]>()
+  const turnBuckets = new Map<string, SessionEntry[]>()
+  const latestMetaByType = new Map<MetaType, MetadataEntry>()
+  const orderedEntries: SessionEntry[] = []
+
+  for (let i = startIndex; i < entries.length; i++) {
+    const entry = entries[i]!
+    orderedEntries.push(entry)
+    nodeById.set(entry.uuid, entry)
+
+    if (entry.entryKind === 'message' && entry.parentUuid) {
+      const siblings = childrenByParent.get(entry.parentUuid) ?? []
+      siblings.push(entry)
+      childrenByParent.set(entry.parentUuid, siblings)
+    }
+    if (entry.entryKind === 'meta' && entry.parentUuid) {
+      const siblings = childrenByParent.get(entry.parentUuid) ?? []
+      siblings.push(entry)
+      childrenByParent.set(entry.parentUuid, siblings)
+    }
+
+    if (entry.entryKind === 'message') {
+      const bucket = turnBuckets.get(entry.turnId) ?? []
+      bucket.push(entry)
+      turnBuckets.set(entry.turnId, bucket)
+    }
+
+    if (entry.entryKind === 'meta') {
+      latestMetaByType.set(entry.metaType, entry)
+    }
+  }
+
+  return { nodeById, childrenByParent, turnBuckets, latestMetaByType, orderedEntries }
+}
+
+function findActiveTip(index: DagIndex): {
+  tipUuid: string
+  midTurnContinuation: boolean
+} {
+  const allUuids = new Set(index.nodeById.keys())
+  const referencedUuids = new Set<string>()
+
+  for (const entry of index.nodeById.values()) {
+    if (entry.parentUuid) referencedUuids.add(entry.parentUuid)
+  }
+
+  const leafUuids = [...allUuids].filter(uuid => !referencedUuids.has(uuid))
+
+  const messageLeaves = leafUuids
+    .map(uuid => index.nodeById.get(uuid)!)
+    .filter(e => e.entryKind === 'message')
+    .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+
+  if (messageLeaves.length === 0) {
+    const last = index.orderedEntries[index.orderedEntries.length - 1]!
+    return { tipUuid: last.uuid, midTurnContinuation: false }
+  }
+
+  const tip = messageLeaves[0]!
+  const tipMessage = tip as MessageEntry
+  const midTurnContinuation =
+    tipMessage.role === 'tool_call' || tipMessage.role === 'thinking'
+
+  return { tipUuid: tip.uuid, midTurnContinuation }
+}
+
+function traceTrunk(index: DagIndex, tipUuid: string): SessionEntry[] {
+  const trunk: SessionEntry[] = []
+  let currentUuid: string | null = tipUuid
+  const visited = new Set<string>()
+
+  while (currentUuid && !visited.has(currentUuid)) {
+    visited.add(currentUuid)
+    const entry = index.nodeById.get(currentUuid)
+    if (!entry) break
+    trunk.push(entry)
+    currentUuid = entry.parentUuid
+  }
+
+  trunk.reverse()
+  return trunk
+}
+
+function stitchSiblings(
+  trunk: SessionEntry[],
+  index: DagIndex,
+): SessionEntry[] {
+  const result: SessionEntry[] = []
+  const stitchedTurns = new Set<string>()
+
+  for (const entry of trunk) {
+    if (entry.entryKind !== 'message') {
+      result.push(entry)
+      continue
+    }
+
+    const msgEntry = entry as MessageEntry
+    const turnId = msgEntry.turnId
+
+    if (
+      (msgEntry.role === 'assistant' || msgEntry.role === 'tool_call') &&
+      !stitchedTurns.has(turnId)
+    ) {
+      stitchedTurns.add(turnId)
+      const turnEntries = index.turnBuckets.get(turnId) ?? []
+      const trunkUuids = new Set(trunk.map(e => e.uuid))
+      const siblings = turnEntries
+        .filter(e => !trunkUuids.has(e.uuid))
+        .filter(e => {
+          const m = e as MessageEntry
+          return (
+            m.role === 'tool_call' ||
+            m.role === 'tool_result' ||
+            m.role === 'thinking'
+          )
+        })
+        .sort((a, b) => a.timestamp.localeCompare(b.timestamp))
+
+      result.push(entry)
+      for (const sibling of siblings) {
+        result.push(sibling)
+      }
+    } else if (!stitchedTurns.has(turnId)) {
+      result.push(entry)
+    }
+  }
+
+  return result
+}
+
+function extractLatestMetadata(index: DagIndex): DagSessionState['latestMetadata'] {
+  const titleMeta = index.latestMetaByType.get('title')
+  const tagMeta = index.latestMetaByType.get('tag')
+  const envMeta = index.latestMetaByType.get('env_state')
+  const summaryMeta = index.latestMetaByType.get('summary')
+  const sessionMeta = index.latestMetaByType.get('session_state')
+
+  return {
+    title: titleMeta?.payload.title as string | undefined,
+    tags: tagMeta?.payload.tags as string[] | undefined,
+    envState: envMeta?.payload as Record<string, unknown> | undefined,
+    summary: summaryMeta?.payload.text as string | undefined,
+    sessionState: sessionMeta?.payload as Record<string, unknown> | undefined,
+  }
+}
+
+function recoverCircuitBreakerStateFromMeta(index: DagIndex): CircuitBreakerState | undefined {
+  const stateMeta = index.latestMetaByType.get('session_state')
+  if (!stateMeta) return undefined
+  const breaker = stateMeta.payload.breaker as CircuitBreakerState | undefined
+  return breaker
+}
+
 export async function loadSession(
   cwd: string,
   sessionId: string,
@@ -495,56 +814,67 @@ export async function loadSession(
     const lines = content.trim().split('\n').filter(Boolean)
     if (lines.length === 0) return { ok: false, reason: 'empty' }
 
-    // Check for legacy events first
     if (hasLegacyEvents(lines)) {
       return { ok: false, reason: 'legacy_unavailable' }
     }
 
-    // Reconstruct messages from new event chain
-    const allEvents: SessionEvent[] = []
+    const allEntries: SessionEntry[] = []
     for (const line of lines) {
-      const event = parseEvent(line)
-      if (event) allEvents.push(event)
-    }
-
-    // Find the last compaction-boundary context_compacted event (has compactMetadata, no message)
-    // These are compaction markers; context_compacted events with a message are serialized context_summary messages.
-    let lastCompactedIndex = -1
-    for (let i = allEvents.length - 1; i >= 0; i--) {
-      const ev = allEvents[i]!
-      if (ev.type === 'context_compacted' && ev.compactMetadata && !ev.message) {
-        lastCompactedIndex = i
-        break
+      const entry = parseEntry(line)
+      if (!entry) {
+        if (hasLegacyEvents([line])) {
+          return { ok: false, reason: 'legacy_unavailable' }
+        }
+        continue
       }
+      allEntries.push(entry)
     }
 
-    const startIndex = lastCompactedIndex >= 0 ? lastCompactedIndex : 0
+    if (allEntries.length === 0) return { ok: false, reason: 'empty' }
+
+    const boundaryIndex = findCompactBoundary(allEntries)
+    const index = buildDagIndex(allEntries, boundaryIndex)
+    const { tipUuid, midTurnContinuation } = findActiveTip(index)
+    const trunk = traceTrunk(index, tipUuid)
+    const stitched = stitchSiblings(trunk, index)
+
     const messages: ChatMessage[] = []
+    for (const entry of stitched) {
+      if (entry.entryKind === 'message') {
+        const msgEntry = entry as MessageEntry
+        if (msgEntry.role === 'system') continue
+        messages.push({
+          ...msgEntry.message,
+          id: msgEntry.uuid,
+        } as ChatMessage)
+      }
+    }
 
-    for (let i = startIndex; i < allEvents.length; i++) {
-      const event = allEvents[i]!
-      // Skip metadata-only events (compaction markers, tool_result_cleared, dehydrated_placeholder)
-      if (event.type === 'tool_result_cleared' || event.type === 'dehydrated_placeholder') {
-        continue
-      }
-      // Skip compaction-boundary context_compacted events (no message, with compactMetadata)
-      if (event.type === 'context_compacted' && event.compactMetadata && !event.message) {
-        continue
-      }
-      // state_reinjected: unwrap the message
-      if (event.type === 'state_reinjected' && event.message) {
-        messages.push({ ...event.message, id: event.uuid } as ChatMessage)
-        continue
-      }
-      const msg = unwrapMessage(event)
-      if (msg) messages.push(msg)
+    if (midTurnContinuation) {
+      messages.push({
+        role: 'user',
+        content:
+          '[System: The previous session ended mid-turn. Continue from where you left off.]',
+      } as ChatMessage)
     }
 
     if (messages.length === 0) return { ok: false, reason: 'empty' }
 
-    const circuitBreakerState = recoverCircuitBreakerState(allEvents)
+    const circuitBreakerState = recoverCircuitBreakerStateFromMeta(index)
 
-    return { ok: true, messages, circuitBreakerState }
+    return {
+      ok: true,
+      messages,
+      tipUuid,
+      latestMetadata: extractLatestMetadata(index),
+      circuitBreakerState,
+      resumeStats: {
+        totalNodes: allEntries.length,
+        trunkLength: trunk.length,
+        stitchedSiblings: stitched.length - trunk.length,
+        midTurnContinuation,
+      },
+    }
   } catch {
     return { ok: false, reason: 'not_found' }
   }
