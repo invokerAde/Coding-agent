@@ -387,6 +387,52 @@ function findCompactBoundary(entries: SessionEntry[]): number {
   return 0
 }
 
+const RESUME_TAIL_SCAN_LINES = 200
+
+/**
+ * Tail-first scan: find compact boundary marker near end of file.
+ * Returns the line index of the boundary (or 0 if none) plus all parsed lines.
+ */
+async function scanResumeBoundary(filePath: string): Promise<{
+  boundaryIndex: number
+  totalLines: number
+  allLines: string[]
+}> {
+  const content = await readFile(filePath, 'utf8')
+  const allLines = content.trim().split('\n').filter(Boolean)
+
+  if (allLines.length === 0) {
+    return { boundaryIndex: 0, totalLines: 0, allLines: [] }
+  }
+
+  // Scan the tail window first for the compact boundary marker
+  const scanStart = Math.max(0, allLines.length - RESUME_TAIL_SCAN_LINES)
+  for (let i = allLines.length - 1; i >= scanStart; i--) {
+    const entry = parseEntry(allLines[i]!)
+    if (
+      entry?.entryKind === 'message' &&
+      (entry as MessageEntry).isCompactBoundary &&
+      entry.parentUuid === null
+    ) {
+      return { boundaryIndex: i, totalLines: allLines.length, allLines }
+    }
+  }
+
+  // No boundary in tail — scan remaining lines
+  for (let i = scanStart - 1; i >= 0; i--) {
+    const entry = parseEntry(allLines[i]!)
+    if (
+      entry?.entryKind === 'message' &&
+      (entry as MessageEntry).isCompactBoundary &&
+      entry.parentUuid === null
+    ) {
+      return { boundaryIndex: i, totalLines: allLines.length, allLines }
+    }
+  }
+
+  return { boundaryIndex: 0, totalLines: allLines.length, allLines }
+}
+
 function buildDagIndex(entries: SessionEntry[], startIndex: number): DagIndex {
   const nodeById = new Map<string, SessionEntry>()
   const childrenByParent = new Map<string, SessionEntry[]>()
@@ -455,17 +501,52 @@ function findActiveTip(index: DagIndex): {
   return { tipUuid: tip.uuid, midTurnContinuation }
 }
 
+const MAX_HEALING_DEPTH = 5
+
+/**
+ * Try to find a valid ancestor via logicalParentUuid when parentUuid is broken.
+ * Only heals within the index (doesn't cross compact boundaries).
+ */
+function findHealingAncestor(
+  index: DagIndex,
+  entry: SessionEntry,
+): SessionEntry | null {
+  const logicalParent = (entry as MessageEntry).logicalParentUuid
+  if (!logicalParent) return null
+
+  const ancestor = index.nodeById.get(logicalParent)
+  if (ancestor) return ancestor
+
+  return null
+}
+
 function traceTrunk(index: DagIndex, tipUuid: string): SessionEntry[] {
   const trunk: SessionEntry[] = []
   let currentUuid: string | null = tipUuid
   const visited = new Set<string>()
+  let truncated = false
 
   while (currentUuid && !visited.has(currentUuid)) {
     visited.add(currentUuid)
     const entry = index.nodeById.get(currentUuid)
     if (!entry) break
     trunk.push(entry)
-    currentUuid = entry.parentUuid
+
+    const nextUuid = entry.parentUuid
+
+    if (nextUuid && !index.nodeById.has(nextUuid)) {
+      // parentUuid broken — try logicalParentUuid healing
+      const healedAncestor = findHealingAncestor(index, entry)
+      if (healedAncestor) {
+        currentUuid = healedAncestor.uuid
+        continue
+      }
+      // Can't heal — stop here
+      truncated = true
+      break
+    }
+
+    currentUuid = nextUuid
   }
 
   trunk.reverse()
@@ -547,16 +628,17 @@ export async function loadSession(
   sessionId: string,
 ): Promise<LoadSessionResult> {
   try {
-    const content = await readFile(sessionFilePath(cwd, sessionId), 'utf8')
-    const lines = content.trim().split('\n').filter(Boolean)
-    if (lines.length === 0) return { ok: false, reason: 'empty' }
+    const filePath = sessionFilePath(cwd, sessionId)
+    const { boundaryIndex, totalLines, allLines } = await scanResumeBoundary(filePath)
 
-    if (hasLegacyEvents(lines)) {
+    if (allLines.length === 0) return { ok: false, reason: 'empty' }
+
+    if (hasLegacyEvents(allLines)) {
       return { ok: false, reason: 'legacy_unavailable' }
     }
 
     const allEntries: SessionEntry[] = []
-    for (const line of lines) {
+    for (const line of allLines) {
       const entry = parseEntry(line)
       if (!entry) {
         if (hasLegacyEvents([line])) {
@@ -569,7 +651,6 @@ export async function loadSession(
 
     if (allEntries.length === 0) return { ok: false, reason: 'empty' }
 
-    const boundaryIndex = findCompactBoundary(allEntries)
     const index = buildDagIndex(allEntries, boundaryIndex)
     const { tipUuid, midTurnContinuation } = findActiveTip(index)
     const trunk = traceTrunk(index, tipUuid)
