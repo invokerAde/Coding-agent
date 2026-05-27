@@ -4,6 +4,7 @@ import type {
   ModelAdapter,
   ProviderThinkingBlock,
   ProviderUsage,
+  MessageEntryRole,
 } from './types.js'
 import type { PermissionManager } from './permissions.js'
 import { compileContextRuntime, toContextBudgetInput, type CompilerDeps } from './context-compiler.js'
@@ -14,7 +15,7 @@ import {
   CircuitBreakerStore,
 } from './compact/auto-compact-pipeline.js'
 import type { AutoCompactPipelineResult } from './compact/auto-compact-pipeline.js'
-import { appendBreakerEvent } from './session.js'
+import { appendBreakerEvent, generateTurnId } from './session.js'
 import { computeContextStatsFromRuntime } from './utils/token-estimator.js'
 import {
   applyToolResultBudget,
@@ -111,7 +112,12 @@ export async function runAgentTurn(args: {
   onContextStats?: (stats: import('./utils/token-estimator.js').ContextStats) => void
   onCompiledRuntime?: (runtime: import('./types.js').CompiledContextRuntime) => void | Promise<void>
   contentReplacementState?: ContentReplacementState
-}): Promise<{ sessionMessages: ChatMessage[]; runtime: CompiledContextRuntime }> {
+}): Promise<{
+    sessionMessages: ChatMessage[]
+    runtime: CompiledContextRuntime
+    turnId: string
+    turnMessages: Array<{ role: MessageEntryRole; message: ChatMessage }>
+  }> {
   const maxSteps = args.maxSteps
   const modelName = args.modelName ?? ''
   let sessionMessages = args.sessionMessages
@@ -120,32 +126,27 @@ export async function runAgentTurn(args: {
   let toolErrorCount = 0
   let sawToolResultThisTurn = false
   let compactedThisTurn = false
+  const turnMessages: Array<{ role: MessageEntryRole; message: ChatMessage }> = []
   const contentReplacementState =
     args.contentReplacementState ?? createContentReplacementState()
+  const turnId = generateTurnId()
 
   const pushContinuationPrompt = (content: string) => {
-    sessionMessages = [
-      ...sessionMessages,
-      {
-        role: 'user',
-        content,
-      },
-    ]
+    const msg: ChatMessage = { role: 'user', content }
+    sessionMessages = [...sessionMessages, msg]
+    turnMessages.push({ role: 'user', message: msg })
   }
 
   const appendThinkingBlocks = (blocks: ProviderThinkingBlock[] | undefined) => {
     if (!blocks || blocks.length === 0) return
-    sessionMessages = [
-      ...sessionMessages,
-      {
-        role: 'assistant_thinking',
-        blocks,
-      },
-    ]
+    const msg: ChatMessage = { role: 'assistant_thinking', blocks }
+    sessionMessages = [...sessionMessages, msg]
+    turnMessages.push({ role: 'thinking', message: msg })
   }
 
   const compileCurrent = (): CompiledContextRuntime => {
-    return compileContextRuntime(sessionMessages, args.compilerDeps)
+    const compiled = compileContextRuntime(sessionMessages, args.compilerDeps)
+    return { ...compiled, turnId }
   }
 
   for (let step = 0; maxSteps == null || step < maxSteps; step++) {
@@ -316,6 +317,8 @@ export async function runAgentTurn(args: {
             },
           ],
           runtime: compileCurrent(),
+          turnId,
+          turnMessages,
         }
       }
 
@@ -328,12 +331,16 @@ export async function runAgentTurn(args: {
         ...sessionMessages,
         withProviderUsage(assistantMessage, next.usage),
       ]
+      turnMessages.push({
+        role: 'assistant' as MessageEntryRole,
+        message: withProviderUsage(assistantMessage, next.usage) as ChatMessage,
+      })
 
       if (!isEmpty) {
         args.onAssistantMessage?.(next.content)
       }
 
-      return { sessionMessages: withAssistant, runtime: compileCurrent() }
+      return { sessionMessages: withAssistant, runtime: compileCurrent(), turnId, turnMessages }
     }
 
     appendThinkingBlocks(next.thinkingBlocks)
@@ -345,6 +352,10 @@ export async function runAgentTurn(args: {
           ...sessionMessages,
           withProviderUsage({ role: 'assistant_progress', content: next.content }, next.usage),
         ]
+        turnMessages.push({
+          role: 'progress' as MessageEntryRole,
+          message: withProviderUsage({ role: 'assistant_progress', content: next.content }, next.usage) as ChatMessage,
+        })
         pushContinuationPrompt(
           'Continue immediately from your <progress> update with concrete tool calls, code changes, or an explicit <final> answer only if the task is complete.',
         )
@@ -361,7 +372,7 @@ export async function runAgentTurn(args: {
     }
 
     if ((next.calls?.length ?? 0) === 0 && next.content && next.contentKind !== 'progress') {
-      return { sessionMessages, runtime: compileCurrent() }
+      return { sessionMessages, runtime: compileCurrent(), turnId, turnMessages }
     }
 
     const executedToolResults: Array<{
@@ -429,6 +440,24 @@ export async function runAgentTurn(args: {
       ...toolResults,
     ]
 
+    for (const entry of executedToolResults) {
+      turnMessages.push({
+        role: 'tool_call' as MessageEntryRole,
+        message: {
+          role: 'assistant_tool_call',
+          toolUseId: entry.call.id,
+          toolName: entry.call.toolName,
+          input: entry.call.input,
+        },
+      })
+    }
+    for (const tr of toolResults) {
+      turnMessages.push({
+        role: 'tool_result' as MessageEntryRole,
+        message: tr as ChatMessage,
+      })
+    }
+
     const awaitUserEntry = executedToolResults.find(entry => entry.result.awaitUser)
     if (awaitUserEntry) {
       const question = awaitUserEntry.result.output.trim()
@@ -442,7 +471,7 @@ export async function runAgentTurn(args: {
             },
           ]
         }
-        return { sessionMessages, runtime: compileCurrent() }
+        return { sessionMessages, runtime: compileCurrent(), turnId, turnMessages }
     }
   }
 
@@ -457,5 +486,7 @@ export async function runAgentTurn(args: {
       },
     ],
     runtime: compileCurrent(),
+    turnId,
+    turnMessages,
   }
 }
