@@ -1,13 +1,13 @@
 import type { McpServerConfig, RuntimeConfig } from '../config.js'
 import type { McpServerSummary } from '../mcp.js'
+import type { OperationalCapability, ToolContext, ToolResult } from '../tool.js'
 import { createMcpBackedTools } from '../mcp.js'
-import { discoverSkills } from '../skills.js'
+import { discoverSkills, skillToCapability } from '../skills.js'
 import { ToolRegistry } from '../tool.js'
 import { askUserTool } from './ask-user.js'
 import { editFileTool } from './edit-file.js'
 import { grepFilesTool } from './grep-files.js'
 import { listFilesTool } from './list-files.js'
-import { createLoadSkillTool } from './load-skill.js'
 import { modifyFileTool } from './modify-file.js'
 import { patchFileTool } from './patch-file.js'
 import { readFileTool } from './read-file.js'
@@ -15,6 +15,7 @@ import { runCommandTool } from './run-command.js'
 import { webFetchTool } from './web-fetch.js'
 import { webSearchTool } from './web-search.js'
 import { writeFileTool } from './write-file.js'
+import { createRegistrySearchTool } from './registry-search.js'
 
 function summarizeServerEndpoint(config: McpServerConfig): string {
   const remoteUrl = config.url?.trim()
@@ -39,6 +40,12 @@ function buildConnectingMcpSummaries(
   }))
 }
 
+// Priority constants
+const PRIORITY_NATIVE = 100
+const PRIORITY_PROJECT = 80
+const PRIORITY_USER = 70
+const PRIORITY_MCP = 50
+
 export async function createDefaultToolRegistry(args: {
   cwd: string
   runtime: RuntimeConfig | null
@@ -46,7 +53,8 @@ export async function createDefaultToolRegistry(args: {
   const skills = await discoverSkills(args.cwd)
   const mcpServers = args.runtime?.mcpServers ?? {}
 
-  return new ToolRegistry([
+  // Create registry with native tools as the initial ToolDefinition set
+  const nativeTools = [
     askUserTool,
     listFilesTool,
     grepFilesTool,
@@ -56,13 +64,85 @@ export async function createDefaultToolRegistry(args: {
     editFileTool,
     patchFileTool,
     runCommandTool,
-    createLoadSkillTool(args.cwd),
     webFetchTool,
     webSearchTool,
-  ], {
+  ]
+
+  const registry = new ToolRegistry(nativeTools, {
     skills,
     mcpServers: buildConnectingMcpSummaries(mcpServers),
   })
+
+  // Register native tools as resident capabilities
+  const residentCapabilities: OperationalCapability[] = nativeTools.map(tool => ({
+    id: tool.name,
+    name: tool.name,
+    source: 'builtin' as const,
+    kind: 'native' as const,
+    searchHints: buildNativeSearchHints(tool.name, tool.description),
+    deferPolicy: 'resident' as const,
+    isEnabled: true,
+    priority: PRIORITY_NATIVE,
+    inputSchema: tool.inputSchema,
+    description: tool.description,
+    schema: tool.schema,
+    run: tool.run as (input: unknown, context: ToolContext) => Promise<ToolResult>,
+  }))
+
+  registry.registerResidentCapabilities(residentCapabilities)
+
+  // Register registry_search as resident (needs registry reference for search)
+  const searchTool = createRegistrySearchTool(() => registry)
+  registry.registerResidentCapabilities([{
+    id: 'registry_search',
+    name: 'registry_search',
+    source: 'builtin' as const,
+    kind: 'native' as const,
+    searchHints: ['search', 'find', 'discover', 'capability', 'skill', 'mcp', 'plugin', 'tool', 'activate', 'deferred'],
+    deferPolicy: 'resident' as const,
+    isEnabled: true,
+    priority: PRIORITY_NATIVE,
+    inputSchema: searchTool.inputSchema,
+    description: searchTool.description,
+    schema: searchTool.schema,
+    run: searchTool.run as (input: unknown, context: ToolContext) => Promise<ToolResult>,
+  }])
+
+  // Also add to toolsStore so find() works
+  registry.addTools([searchTool])
+
+  // Register skills as deferred capabilities
+  const skillCapabilities = skills.map(s => skillToCapability(s))
+  registry.registerDeferredCapabilities(skillCapabilities)
+
+  return registry
+}
+
+function buildNativeSearchHints(name: string, description: string): string[] {
+  // Pre-defined hints for each native tool
+  const known: Record<string, string[]> = {
+    ask_user: ['ask', 'question', 'user', 'clarify', 'prompt', 'input'],
+    list_files: ['list', 'directory', 'files', 'ls', 'folder', 'structure'],
+    grep_files: ['grep', 'search', 'code', 'find', 'pattern', 'regex', 'content'],
+    read_file: ['read', 'file', 'view', 'open', 'content', 'cat'],
+    write_file: ['write', 'file', 'create', 'save', 'output'],
+    modify_file: ['modify', 'edit', 'change', 'line', 'replace', 'update'],
+    edit_file: ['edit', 'search', 'replace', 'find', 'string', 'substitute'],
+    patch_file: ['patch', 'diff', 'unified', 'apply', 'hunk'],
+    run_command: ['run', 'command', 'shell', 'bash', 'execute', 'terminal', 'build', 'test', 'npm', 'git'],
+    web_fetch: ['fetch', 'web', 'http', 'url', 'download', 'page'],
+    web_search: ['search', 'web', 'internet', 'find', 'google', 'query'],
+  }
+  if (known[name]) return known[name]!
+
+  const tokens = new Set<string>()
+  for (const t of name.toLowerCase().split(/[_\-\s]+/)) {
+    if (t.length > 1) tokens.add(t)
+  }
+  for (const t of description.toLowerCase().split(/\s+/)) {
+    if (t.length > 3 && !tokens.has(t)) tokens.add(t)
+  }
+  return [...tokens].slice(0, 8)
 }
 
 export async function hydrateMcpTools(args: {
@@ -74,7 +154,9 @@ export async function hydrateMcpTools(args: {
     cwd: args.cwd,
     mcpServers: args.runtime?.mcpServers ?? {},
   })
-  args.tools.addTools(mcp.tools)
+
+  // Register MCP tools as deferred capabilities (not full tools)
+  args.tools.registerDeferredCapabilities(mcp.capabilities)
   args.tools.setMcpServers(mcp.servers)
   args.tools.addDisposer(mcp.dispose)
 }
