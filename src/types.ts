@@ -293,3 +293,53 @@ export type SessionMeta = {
   legacy: boolean
 }
 
+// ── Turn Persistence Plan Types ──
+
+/** 工具结果引用：通过 toolUseId 找到对应 tool_call 的落盘 uuid */
+export type ToolResultParentRef = { toolUseId: string }
+
+/** turn plan 中每条消息的父节点引用语义 */
+export type TurnParentRef =
+  | 'activeTip'       // 挂到当前 activeTipUuid（用户消息）
+  | 'lastUserMessage' // 挂到本轮用户消息（assistant 锚点）
+  | 'anchor'          // 挂到本轮 assistant 锚点（tool_call、progress、thinking）
+  | ToolResultParentRef  // 挂到对应 tool_call 的 uuid
+
+export type TurnEntryPlan = {
+  kind: 'user' | 'assistant' | 'thinking' | 'progress' | 'tool_call' | 'tool_result'
+  message: ChatMessage
+  parentRef: TurnParentRef
+  isAnchor?: boolean  // true 表示本条 assistant 是本轮锚点
+}
+
+export type SummaryMetaPayload = {
+  text: string
+  trigger: 'auto' | 'manual'
+  preTokens: number
+  postTokens: number
+  removedCount: number
+}
+
+export type EnvStatePayload = {
+  cwd: string
+  model?: string
+  permissionMode?: string
+}
+
+export type SessionStatePayload = {
+  latestTip?: string
+  lastActiveTurn?: string
+  breaker?: CircuitBreakerState
+  forkSourceSessionId?: string
+  forkSourceTipUuid?: string
+  rootLogicalParentUuid?: string
+}
+
+/** Fork session 文件头部的 root metadata */
+export type ForkRootMeta = {
+  forkSourceSessionId: string
+  forkSourceTipUuid: string
+  rootLogicalParentUuid: string | null
+  forkTimestamp: string
+}
+
