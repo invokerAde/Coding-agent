@@ -310,6 +310,7 @@ export async function runAgentTurn(args: {
         args.onAssistantMessage?.(fallbackContent)
         appendThinkingBlocks(next.thinkingBlocks)
         if (!anchorSet) {
+          anchorSet = true
           turnPlan.push({
             kind: 'assistant',
             message: { role: 'assistant', content: fallbackContent },
