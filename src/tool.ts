@@ -116,7 +116,6 @@ export class ToolRegistry {
   // ── Capability registry ──
   private capabilities: OperationalCapability[] = []
   private activatedIds: Set<string> = new Set()
-  private residentToolDefs: ToolDefinition[] = []
 
   constructor(
     tools: ToolDefinition[],
@@ -124,7 +123,6 @@ export class ToolRegistry {
     disposer?: () => Promise<void>,
   ) {
     this.toolsStore = [...tools]
-    this.residentToolDefs = [...tools]
     this.metadataStore = metadata
     if (disposer) {
       this.disposers.push(disposer)
