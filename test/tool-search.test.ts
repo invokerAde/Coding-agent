@@ -103,9 +103,8 @@ describe('searchCapabilities', () => {
     })
     const r = searchCapabilities([cap], 'list files')
     assert.equal(r.length, 1)
-    // 'list' exact match +10, 'files' partial match +5 → 15
-    // (partial because 'Files' → 'files' after toLowerCase in tokenize)
-    assert.equal(r[0]!.score, 15)
+    // 'list' exact +10, 'files' exact +10 → 20
+    assert.equal(r[0]!.score, 20)
   })
 
   // ── MCP name slice scoring: exact +12, partial +6 ──
