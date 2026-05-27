@@ -26,6 +26,7 @@ import {
   appendBreakerEvent,
   appendMessageEntry,
   appendMetadataEntry,
+  reAppendSessionMetadata,
   loadTranscript,
   forkSession,
   cleanupExpiredSessions,
@@ -60,7 +61,7 @@ import {
 } from './ui.js'
 import type { RuntimeConfig } from './config.js'
 import type { ToolRegistry } from './tool.js'
-import type { ChatMessage, ModelAdapter, DagSessionState } from './types.js'
+import type { ChatMessage, ModelAdapter, DagSessionState, TurnEntryPlan } from './types.js'
 import type { ContextStats } from './utils/token-estimator.js'
 import { computeContextStatsFromRuntime } from './utils/token-estimator.js'
 import {
@@ -787,6 +788,22 @@ async function resumeSession(
   state.transcriptScrollOffset = 0
 }
 
+function resolveParentUuid(
+  parentRef: TurnEntryPlan['parentRef'],
+  activeTipUuid: string | null,
+  lastUserMessageUuid: string | null,
+  anchorUuid: string | null,
+  toolCallUuidByToolUseId: Map<string, string>,
+): string | null {
+  if (parentRef === 'activeTip') return activeTipUuid
+  if (parentRef === 'lastUserMessage') return lastUserMessageUuid
+  if (parentRef === 'anchor') return anchorUuid
+  if (typeof parentRef === 'object' && 'toolUseId' in parentRef) {
+    return toolCallUuidByToolUseId.get(parentRef.toolUseId) ?? anchorUuid
+  }
+  return activeTipUuid
+}
+
 async function handleInput(
   args: TtyAppArgs,
   state: ScreenState,
@@ -1085,15 +1102,14 @@ async function handleInput(
   }
 
   args.sessionMessages.push({ role: 'user', content: input })
-  // Persist user message to session log
-  appendMessageEntry(args.cwd, args.sessionId, {
+  // Persist user message — DAG: hangs from activeTipUuid
+  const userMsgUuid = await appendMessageEntry(args.cwd, args.sessionId, {
     parentUuid: args.dagState.activeTipUuid,
     turnId: args.dagState.activeTurnId,
     role: 'user',
     message: { role: 'user', content: input },
-  }).then(newUuid => {
-    args.dagState.activeTipUuid = newUuid
-  }).catch(() => {})
+  })
+  args.dagState.activeTipUuid = userMsgUuid
   pushTranscriptEntry(state, {
     kind: 'user',
     body: input,
@@ -1300,18 +1316,55 @@ async function handleInput(
     args.sessionMessages.length = 0
     args.sessionMessages.push(...nextResult.sessionMessages)
 
-    // Persist each turn message as a DAG entry
-    let parentUuid = args.dagState.activeTipUuid
-    for (const tm of nextResult.turnMessages) {
+    // Persist turn messages with DAG structure
+    const turnPlan = nextResult.turnPlan
+    const toolCallUuidByToolUseId = new Map<string, string>()
+    let anchorUuid: string | null = null
+    let lastUserMessageUuid: string | null = null
+    let newTipUuid: string | null = args.dagState.activeTipUuid
+
+    for (const planEntry of turnPlan) {
+      const parentUuid = resolveParentUuid(
+        planEntry.parentRef,
+        args.dagState.activeTipUuid,
+        lastUserMessageUuid,
+        anchorUuid,
+        toolCallUuidByToolUseId,
+      )
+
+      const role =
+        planEntry.kind === 'user' ? 'user' as const :
+        planEntry.kind === 'assistant' ? 'assistant' as const :
+        planEntry.kind === 'thinking' ? 'thinking' as const :
+        planEntry.kind === 'progress' ? 'progress' as const :
+        planEntry.kind === 'tool_call' ? 'tool_call' as const :
+        planEntry.kind === 'tool_result' ? 'tool_result' as const :
+        'system' as const
+
       const newUuid = await appendMessageEntry(args.cwd, args.sessionId, {
         parentUuid,
         turnId: nextResult.turnId,
-        role: tm.role,
-        message: tm.message,
+        role,
+        message: planEntry.message,
       })
-      parentUuid = newUuid
+
+      // Track anchor
+      if (planEntry.isAnchor) {
+        anchorUuid = newUuid
+      }
+
+      // Track tool_call uuid by toolUseId for tool_result resolution
+      if (planEntry.kind === 'tool_call') {
+        const tcMsg = planEntry.message as { toolUseId?: string }
+        if (tcMsg.toolUseId) {
+          toolCallUuidByToolUseId.set(tcMsg.toolUseId, newUuid)
+        }
+      }
+
+      newTipUuid = newUuid
     }
-    args.dagState.activeTipUuid = parentUuid
+
+    args.dagState.activeTipUuid = newTipUuid
     args.dagState.activeTurnId = nextResult.turnId
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
