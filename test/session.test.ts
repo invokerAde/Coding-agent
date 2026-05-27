@@ -1734,8 +1734,23 @@ describe('DAG two-phase resume scan', () => {
     await writeFile(filePath, lines.join('\n') + '\n', 'utf8')
 
     const scan = await scanResumeBoundary(filePath)
-    assert.equal(scan.foundBoundary, true, 'should find boundary')
-    assert.equal(scan.usedFallback, true, 'should use full-file fallback when post-boundary > 64KB')
+    // Boundary is outside the 64KB tail window, so scanResumeBoundary returns
+    // foundBoundary=false and usedFallback=true. loadSession will handle full-file recovery.
+    assert.equal(scan.foundBoundary, false,
+      'should not find boundary when it is outside tail window')
+    assert.equal(scan.usedFallback, true,
+      'should signal fallback when boundary is outside tail window')
+
+    // Verify loadSession still recovers correctly via full-file fallback
+    const loaded = await loadSession(TEST_CWD, sessionId)
+    assert.equal(loaded.ok, true)
+    if (!loaded.ok) throw new Error('unreachable')
+    assert.equal(loaded.resumeStats!.foundBoundary, false)
+    assert.equal(loaded.resumeStats!.usedFallback, true)
+    // Should still find the boundary message in the loaded messages
+    const contents = loaded.messages.map(m => (m as { content?: string }).content)
+    const hasCompactPoint = contents.some(c => c?.includes('Compact point'))
+    assert.equal(hasCompactPoint, true, 'full-file fallback should recover boundary message')
   })
 
   it('scanResumeBoundary returns foundBoundary=false when no boundary exists', async () => {
@@ -2386,5 +2401,431 @@ describe('DAG degraded interface regression', () => {
       assert.notEqual(result.latestMetadata.title, 'OLD title from pre-boundary',
         'pre-boundary title must not appear in active metadata')
     }
+  })
+})
+
+// ─────────────────────────────────────────────────────────────
+// Test 22: DAG /fork runtime metadata preservation
+// ─────────────────────────────────────────────────────────────
+
+describe('DAG /fork runtime metadata', () => {
+  // Simulates the dagState initialization that the /fork handler performs
+  function buildForkDagState(result: { sessionId: string; forkSourceSessionId: string; forkSourceTipUuid: string; rootLogicalParentUuid: string | null }) {
+    return {
+      latestMetadata: {
+        sessionState: {
+          forkSourceSessionId: result.forkSourceSessionId,
+          forkSourceTipUuid: result.forkSourceTipUuid,
+          rootLogicalParentUuid: result.rootLogicalParentUuid ?? undefined,
+        },
+      },
+    }
+  }
+
+  function getForkSourceInfo(dagState: { latestMetadata: { sessionState?: Record<string, unknown> } }): {
+    sessionId: string; tipUuid: string; rootLogicalParentUuid?: string | null
+  } | undefined {
+    const s = dagState.latestMetadata.sessionState
+    if (s?.forkSourceSessionId) {
+      return {
+        sessionId: s.forkSourceSessionId as string,
+        tipUuid: s.forkSourceTipUuid as string ?? '',
+        rootLogicalParentUuid: s.rootLogicalParentUuid as string | undefined,
+      }
+    }
+    return undefined
+  }
+
+  it('/fork followed by reAppendSessionMetadata preserves fork fields without resume', async () => {
+    const sourceId = uid()
+    const turnId = generateTurnId()
+
+    let tip: string | null = null
+    tip = await appendMessageEntry(TEST_CWD, sourceId, {
+      parentUuid: tip, turnId,
+      role: 'user', message: makeUserMsg('Source message'),
+    })
+    tip = await appendMessageEntry(TEST_CWD, sourceId, {
+      parentUuid: tip, turnId,
+      role: 'assistant', message: makeAssistantMsg('Source reply'),
+    })
+
+    const forkResult = await forkSession(TEST_CWD, sourceId)
+    assert.ok(forkResult, 'forkSession must succeed')
+
+    // Simulate the /fork handler's dagState initialization (with the fix)
+    const dagState = buildForkDagState(forkResult)
+
+    // Call reAppendSessionMetadata with the fork info (simulating any checkpoint)
+    await reAppendSessionMetadata(TEST_CWD, forkResult.sessionId, {
+      latestTip: forkResult.forkSourceTipUuid,
+      lastActiveTurn: generateTurnId(),
+      forkSourceInfo: getForkSourceInfo(dagState as any),
+      envState: { cwd: TEST_CWD, model: 'test' },
+    })
+
+    // Read the file — last session_state must have fork fields
+    const filePath = sessionFilePath(TEST_CWD, forkResult.sessionId)
+    const content = await readFile(filePath, 'utf8')
+    const entries = content.trim().split('\n').filter(Boolean).map((l: string) => JSON.parse(l))
+    const lastSS = entries.filter((e: any) =>
+      e.entryKind === 'meta' && e.metaType === 'session_state'
+    ).at(-1)
+
+    assert.ok(lastSS, 'last session_state must exist')
+    assert.equal(lastSS.payload.forkSourceSessionId, sourceId,
+      'forkSourceSessionId must be in last session_state payload')
+    assert.equal(lastSS.payload.forkSourceTipUuid, forkResult.forkSourceTipUuid,
+      'forkSourceTipUuid must be in last session_state payload')
+    assert.equal(lastSS.payload.rootLogicalParentUuid, forkResult.rootLogicalParentUuid,
+      'rootLogicalParentUuid must be in last session_state payload')
+  })
+
+  it('/fork then rename preserves fork fields in last session_state', async () => {
+    const sourceId = uid()
+    let tip: string | null = null
+    tip = await appendMessageEntry(TEST_CWD, sourceId, {
+      parentUuid: tip, turnId: generateTurnId(),
+      role: 'user', message: makeUserMsg('Source'),
+    })
+
+    const forkResult = await forkSession(TEST_CWD, sourceId)
+    assert.ok(forkResult)
+
+    const dagState = buildForkDagState(forkResult)
+
+    // Rename
+    await renameSession(TEST_CWD, forkResult.sessionId, 'Fork Renamed')
+
+    // Re-append with fork info
+    await reAppendSessionMetadata(TEST_CWD, forkResult.sessionId, {
+      latestTip: forkResult.forkSourceTipUuid,
+      lastActiveTurn: generateTurnId(),
+      forkSourceInfo: getForkSourceInfo(dagState as any),
+      envState: { cwd: TEST_CWD, model: 'test' },
+    })
+
+    const filePath = sessionFilePath(TEST_CWD, forkResult.sessionId)
+    const content = await readFile(filePath, 'utf8')
+    const entries = content.trim().split('\n').filter(Boolean).map((l: string) => JSON.parse(l))
+    const lastSS = entries.filter((e: any) =>
+      e.entryKind === 'meta' && e.metaType === 'session_state'
+    ).at(-1)
+
+    assert.ok(lastSS)
+    assert.equal(lastSS.payload.forkSourceSessionId, sourceId,
+      'fork fields must survive rename')
+    assert.equal(lastSS.payload.forkSourceTipUuid, forkResult.forkSourceTipUuid)
+  })
+
+  it('/fork then compact preserves fork fields in last session_state', async () => {
+    const sourceId = uid()
+    let tip: string | null = null
+    tip = await appendMessageEntry(TEST_CWD, sourceId, {
+      parentUuid: tip, turnId: generateTurnId(),
+      role: 'user', message: makeUserMsg('Source for compact test'),
+    })
+
+    const forkResult = await forkSession(TEST_CWD, sourceId)
+    assert.ok(forkResult)
+
+    const dagState = buildForkDagState(forkResult)
+
+    // Write a message to fork
+    const msgUuid = await appendMessageEntry(TEST_CWD, forkResult.sessionId, {
+      parentUuid: forkResult.forkSourceTipUuid,
+      turnId: generateTurnId(),
+      role: 'user',
+      message: makeUserMsg('Fork message to compact'),
+    })
+
+    // Compact
+    const mockResult: AutoCompactPipelineResult = {
+      messages: [
+        { role: 'context_summary', content: 'Compact fork', compressedCount: 1, timestamp: Date.now() } as ChatMessage,
+        { role: 'state_reinjection', content: 'State', currentPlan: 'test' } as ChatMessage,
+        makeUserMsg('Tail after compact'),
+      ],
+      summary: { role: 'context_summary', content: 'Compact fork', compressedCount: 1, timestamp: Date.now() } as ChatMessage,
+      stateReinjection: { role: 'state_reinjection', content: 'State', currentPlan: 'test' } as ChatMessage,
+      tokensBefore: 500, tokensAfter: 100,
+      removedCount: 1, trigger: 'manual',
+      dehydrationStats: { mediaPlaceholdersCreated: 0, toolResultsCleared: 0, toolResultsKept: 0, totalMessagesProcessed: 0 },
+      ptlRecoveryAttempts: 0,
+      circuitBreakerState: { consecutiveFailures: 0, maxFailures: 3, opened: false },
+      breakerJustOpened: false,
+    }
+
+    const { firstNewUuid } = await appendCompactionEntries(
+      TEST_CWD, forkResult.sessionId, mockResult, msgUuid, generateTurnId(),
+    )
+
+    await reAppendSessionMetadata(TEST_CWD, forkResult.sessionId, {
+      latestTip: firstNewUuid,
+      lastActiveTurn: generateTurnId(),
+      forkSourceInfo: getForkSourceInfo(dagState as any),
+      envState: { cwd: TEST_CWD, model: 'test' },
+    })
+
+    const filePath = sessionFilePath(TEST_CWD, forkResult.sessionId)
+    const content = await readFile(filePath, 'utf8')
+    const entries = content.trim().split('\n').filter(Boolean).map((l: string) => JSON.parse(l))
+    const lastSS = entries.filter((e: any) =>
+      e.entryKind === 'meta' && e.metaType === 'session_state'
+    ).at(-1)
+
+    assert.ok(lastSS)
+    assert.equal(lastSS.payload.forkSourceSessionId, sourceId,
+      'fork fields must survive compact')
+    assert.ok(lastSS.payload.latestTip, 'latestTip must be present after compact')
+  })
+})
+
+// ─────────────────────────────────────────────────────────────
+// Test 23: DAG resumeStats diagnostics
+// ─────────────────────────────────────────────────────────────
+
+describe('DAG resumeStats diagnostics', () => {
+  it('resumeStats.foundBoundary=true usedFallback=false when compact boundary in tail window', async () => {
+    const sessionId = uid()
+
+    // Write 100 messages then compact (boundary will be in tail window)
+    let tip: string | null = null
+    for (let i = 0; i < 100; i++) {
+      tip = await appendMessageEntry(TEST_CWD, sessionId, {
+        parentUuid: tip,
+        turnId: generateTurnId(),
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        message: i % 2 === 0
+          ? makeUserMsg(`Msg ${i}`)
+          : makeAssistantMsg(`Reply ${i}`),
+      })
+    }
+
+    const mockResult: AutoCompactPipelineResult = {
+      messages: [
+        { role: 'context_summary', content: 'Summary', compressedCount: 100, timestamp: Date.now() } as ChatMessage,
+        { role: 'state_reinjection', content: 'State', currentPlan: 'test' } as ChatMessage,
+        makeUserMsg('Tail'),
+      ],
+      summary: { role: 'context_summary', content: 'Summary', compressedCount: 100, timestamp: Date.now() } as ChatMessage,
+      stateReinjection: { role: 'state_reinjection', content: 'State', currentPlan: 'test' } as ChatMessage,
+      tokensBefore: 10000, tokensAfter: 500,
+      removedCount: 100, trigger: 'manual',
+      dehydrationStats: { mediaPlaceholdersCreated: 0, toolResultsCleared: 0, toolResultsKept: 0, totalMessagesProcessed: 0 },
+      ptlRecoveryAttempts: 0,
+      circuitBreakerState: { consecutiveFailures: 0, maxFailures: 3, opened: false },
+      breakerJustOpened: false,
+    }
+
+    await appendCompactionEntries(TEST_CWD, sessionId, mockResult, tip, generateTurnId())
+
+    const result = await loadSession(TEST_CWD, sessionId)
+    assert.equal(result.ok, true)
+    if (!result.ok) throw new Error('unreachable')
+
+    assert.equal(result.resumeStats!.foundBoundary, true,
+      'foundBoundary must be true when compact boundary exists in tail')
+    assert.equal(result.resumeStats!.usedFallback, false,
+      'usedFallback must be false when boundary found in tail window')
+  })
+
+  it('resumeStats.foundBoundary=false usedFallback=true when no compact boundary exists', async () => {
+    const sessionId = uid()
+
+    let tip: string | null = null
+    for (let i = 0; i < 10; i++) {
+      tip = await appendMessageEntry(TEST_CWD, sessionId, {
+        parentUuid: tip,
+        turnId: generateTurnId(),
+        role: 'user',
+        message: makeUserMsg(`Msg ${i}`),
+      })
+    }
+
+    const result = await loadSession(TEST_CWD, sessionId)
+    assert.equal(result.ok, true)
+    if (!result.ok) throw new Error('unreachable')
+
+    assert.equal(result.resumeStats!.foundBoundary, false,
+      'foundBoundary must be false when no boundary')
+    assert.equal(result.resumeStats!.usedFallback, true,
+      'usedFallback must be true when no boundary (full-file recovery)')
+    // All messages should be recovered
+    assert.equal(result.messages.length, 10, 'all 10 messages should be recovered')
+  })
+
+  it('usedFallback=true even when small file fits entirely in tail window with no boundary', async () => {
+    const sessionId = uid()
+    const filePath = sessionFilePath(TEST_CWD, sessionId)
+    await mkdir(path.dirname(filePath), { recursive: true })
+
+    // Write only 3 small messages — entire file will fit in the 64KB tail window
+    const now = new Date().toISOString()
+    const entries = [
+      serializeEntry({
+        entryKind: 'message', uuid: 's1', sessionId, cwd: TEST_CWD,
+        timestamp: now, parentUuid: null, logicalParentUuid: null,
+        turnId: generateTurnId(), role: 'user',
+        message: makeUserMsg('Small file msg 1'),
+      } as MessageEntry),
+      serializeEntry({
+        entryKind: 'message', uuid: 's2', sessionId, cwd: TEST_CWD,
+        timestamp: new Date(Date.now() + 1000).toISOString(),
+        parentUuid: 's1', logicalParentUuid: null,
+        turnId: generateTurnId(), role: 'assistant',
+        message: makeAssistantMsg('Small file msg 2'),
+      } as MessageEntry),
+    ]
+
+    await writeFile(filePath, entries.join('\n') + '\n', 'utf8')
+
+    const result = await loadSession(TEST_CWD, sessionId)
+    assert.equal(result.ok, true)
+    if (!result.ok) throw new Error('unreachable')
+
+    // Even though the file is small and fits in the tail window,
+    // without a compact boundary we must signal usedFallback=true
+    assert.equal(result.resumeStats!.foundBoundary, false)
+    assert.equal(result.resumeStats!.usedFallback, true,
+      'usedFallback must be true even for small boundary-less files')
+    assert.equal(result.messages.length, 2, 'should recover both messages')
+  })
+
+  it('boundary-only file: resumeStats.foundBoundary=true usedFallback=false', async () => {
+    const sessionId = uid()
+    const filePath = sessionFilePath(TEST_CWD, sessionId)
+    await mkdir(path.dirname(filePath), { recursive: true })
+
+    const boundaryEntry = serializeEntry({
+      entryKind: 'message', uuid: 'bo1',
+      sessionId, cwd: TEST_CWD,
+      timestamp: new Date().toISOString(),
+      parentUuid: null, logicalParentUuid: 'ancestor',
+      turnId: generateTurnId(), role: 'user',
+      message: { role: 'context_summary', content: 'Only boundary', compressedCount: 50, timestamp: Date.now() } as ChatMessage,
+      isCompactBoundary: true,
+    } as MessageEntry)
+
+    await writeFile(filePath, boundaryEntry + '\n', 'utf8')
+
+    const result = await loadSession(TEST_CWD, sessionId)
+    assert.ok(result.ok || (result.ok === false && result.reason === 'empty'),
+      'must not crash on boundary-only file')
+
+    if (result.ok) {
+      assert.equal(result.resumeStats!.foundBoundary, true,
+        'foundBoundary must be true for boundary-only file')
+      assert.equal(result.resumeStats!.usedFallback, false,
+        'usedFallback must be false for boundary-only file')
+    }
+  })
+})
+
+// ─────────────────────────────────────────────────────────────
+// Test 24: DAG listSessions fork consistency
+// ─────────────────────────────────────────────────────────────
+
+describe('DAG listSessions fork consistency', () => {
+  it('listSessions returns fork fields matching loadSession latestMetadata', async () => {
+    const sourceId = uid()
+    const turnId = generateTurnId()
+
+    let tip: string | null = null
+    tip = await appendMessageEntry(TEST_CWD, sourceId, {
+      parentUuid: tip, turnId,
+      role: 'user', message: makeUserMsg('Source for list test'),
+    })
+
+    const forkResult = await forkSession(TEST_CWD, sourceId)
+    assert.ok(forkResult)
+
+    // Add a message to fork so it has local content
+    await appendMessageEntry(TEST_CWD, forkResult.sessionId, {
+      parentUuid: forkResult.forkSourceTipUuid,
+      turnId: generateTurnId(),
+      role: 'user',
+      message: makeUserMsg('Fork local message'),
+    })
+
+    // Verify listSessions returns fork fields
+    const sessions = await listSessions(TEST_CWD)
+    const listed = sessions.find(s => s.id === forkResult.sessionId)
+    assert.ok(listed, 'fork session must appear in listSessions')
+    assert.equal(listed!.forkSourceSessionId, sourceId,
+      'listSessions must return forkSourceSessionId')
+    assert.equal(listed!.forkSourceTipUuid, forkResult.forkSourceTipUuid,
+      'listSessions must return forkSourceTipUuid')
+    assert.equal(listed!.rootLogicalParentUuid, forkResult.rootLogicalParentUuid,
+      'listSessions must return rootLogicalParentUuid')
+
+    // Verify loadSession returns same fork fields
+    const loaded = await loadSession(TEST_CWD, forkResult.sessionId)
+    assert.equal(loaded.ok, true)
+    if (!loaded.ok) throw new Error('unreachable')
+
+    const ss = loaded.latestMetadata.sessionState as Record<string, unknown> | undefined
+    assert.ok(ss, 'sessionState must exist in loadSession result')
+    assert.equal(ss!.forkSourceSessionId, listed!.forkSourceSessionId,
+      'loadSession and listSessions must agree on forkSourceSessionId')
+    assert.equal(ss!.forkSourceTipUuid, listed!.forkSourceTipUuid,
+      'loadSession and listSessions must agree on forkSourceTipUuid')
+  })
+
+  it('non-fork session has undefined fork fields in listSessions', async () => {
+    const sessionId = uid()
+
+    let tip: string | null = null
+    tip = await appendMessageEntry(TEST_CWD, sessionId, {
+      parentUuid: tip, turnId: generateTurnId(),
+      role: 'user', message: makeUserMsg('Regular session'),
+    })
+    await appendMetadataEntry(TEST_CWD, sessionId, {
+      parentUuid: tip, metaType: 'title',
+      payload: { title: 'Regular Session' },
+    })
+
+    const sessions = await listSessions(TEST_CWD)
+    const listed = sessions.find(s => s.id === sessionId)
+    assert.ok(listed)
+    assert.equal(listed!.forkSourceSessionId, undefined,
+      'non-fork session must not have forkSourceSessionId')
+    assert.equal(listed!.forkSourceTipUuid, undefined,
+      'non-fork session must not have forkSourceTipUuid')
+    assert.equal(listed!.rootLogicalParentUuid, undefined,
+      'non-fork session must not have rootLogicalParentUuid')
+  })
+
+  it('listSessions fork fields survive rename and re-append', async () => {
+    const sourceId = uid()
+
+    let tip: string | null = null
+    tip = await appendMessageEntry(TEST_CWD, sourceId, {
+      parentUuid: tip, turnId: generateTurnId(),
+      role: 'user', message: makeUserMsg('Source'),
+    })
+
+    const forkResult = await forkSession(TEST_CWD, sourceId)
+    assert.ok(forkResult)
+
+    // Rename + re-append metadata
+    await renameSession(TEST_CWD, forkResult.sessionId, 'Renamed Fork')
+    await reAppendSessionMetadata(TEST_CWD, forkResult.sessionId, {
+      latestTip: forkResult.forkSourceTipUuid,
+      lastActiveTurn: generateTurnId(),
+      forkSourceInfo: {
+        sessionId: sourceId,
+        tipUuid: forkResult.forkSourceTipUuid,
+        rootLogicalParentUuid: forkResult.rootLogicalParentUuid,
+      },
+      envState: { cwd: TEST_CWD, model: 'test' },
+    })
+
+    // listSessions should still show fork fields
+    const sessions = await listSessions(TEST_CWD)
+    const listed = sessions.find(s => s.id === forkResult.sessionId)
+    assert.ok(listed)
+    assert.equal(listed!.forkSourceSessionId, sourceId,
+      'fork fields must survive rename in listSessions')
   })
 })

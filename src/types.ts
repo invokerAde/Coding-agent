@@ -147,6 +147,8 @@ export type DagResumeResult = {
     midTurnContinuation: boolean
     wasTruncated?: boolean
     healedHops?: number
+    foundBoundary: boolean
+    usedFallback: boolean
   }
 }
 
@@ -296,6 +298,9 @@ export type SessionMeta = {
   messageCount: number
   updatedAt: number
   legacy: boolean
+  forkSourceSessionId?: string
+  forkSourceTipUuid?: string
+  rootLogicalParentUuid?: string
 }
 
 // ── Turn Persistence Plan Types ──

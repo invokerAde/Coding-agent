@@ -456,30 +456,8 @@ export async function scanResumeBoundary(filePath: string): Promise<{
     }
   }
 
-  // Boundary not in tail window — fallback to full-file scan
-  if (stats.size > readSize) {
-    const content = await readFile(filePath, 'utf8')
-    const fullLines = content.split('\n').filter(l => l.trim().length > 0)
-
-    for (let i = fullLines.length - 1; i >= 0; i--) {
-      const entry = parseEntry(fullLines[i]!)
-      if (
-        entry?.entryKind === 'message' &&
-        (entry as MessageEntry).isCompactBoundary &&
-        entry.parentUuid === null
-      ) {
-        // Calculate byte offset of this line in the full file
-        const linesBefore = fullLines.slice(0, i)
-        const textBefore = linesBefore.join('\n') + (linesBefore.length > 0 ? '\n' : '')
-        const boundaryByteOffset = Buffer.byteLength(textBefore, 'utf8')
-        return { foundBoundary: true, startByteOffset: boundaryByteOffset, usedFallback: true }
-      }
-    }
-    return { foundBoundary: false, startByteOffset: 0, usedFallback: true }
-  }
-
-  // File fits in tail window, no boundary found
-  return { foundBoundary: false, startByteOffset: 0, usedFallback: false }
+  // Boundary not in tail window — signal fallback, let loadSession handle full-file recovery
+  return { foundBoundary: false, startByteOffset: 0, usedFallback: true }
 }
 
 function buildDagIndex(entries: SessionEntry[], startIndex: number): DagIndex {
@@ -824,6 +802,8 @@ export async function loadSession(
         midTurnContinuation,
         wasTruncated,
         healedHops,
+        foundBoundary,
+        usedFallback,
       },
     }
   } catch {
@@ -916,6 +896,9 @@ async function scanSessionTail(
   summary?: string
   updatedAt: number
   messageCount: number
+  forkSourceSessionId?: string
+  forkSourceTipUuid?: string
+  rootLogicalParentUuid?: string
 }> {
   try {
     const stats = await stat(filePath)
@@ -934,6 +917,9 @@ async function scanSessionTail(
     const tags: string[] = []
     let summary: string | undefined
     let messageCount = 0
+    let forkSourceSessionId: string | undefined
+    let forkSourceTipUuid: string | undefined
+    let rootLogicalParentUuid: string | undefined
 
     for (const line of lines) {
       const entry = parseEntry(line)
@@ -954,11 +940,16 @@ async function scanSessionTail(
           case 'summary':
             summary = meta.payload.text as string | undefined
             break
+          case 'session_state':
+            forkSourceSessionId = meta.payload.forkSourceSessionId as string | undefined
+            forkSourceTipUuid = meta.payload.forkSourceTipUuid as string | undefined
+            rootLogicalParentUuid = meta.payload.rootLogicalParentUuid as string | undefined
+            break
         }
       }
     }
 
-    return { title, tags, summary, updatedAt: stats.mtime.getTime(), messageCount }
+    return { title, tags, summary, updatedAt: stats.mtime.getTime(), messageCount, forkSourceSessionId, forkSourceTipUuid, rootLogicalParentUuid }
   } catch {
     return { tags: [], updatedAt: 0, messageCount: 0 }
   }
@@ -993,6 +984,9 @@ export async function listSessions(cwd: string): Promise<SessionMeta[]> {
         messageCount: tail.messageCount,
         updatedAt: tail.updatedAt,
         legacy: head.legacy,
+        forkSourceSessionId: tail.forkSourceSessionId,
+        forkSourceTipUuid: tail.forkSourceTipUuid,
+        rootLogicalParentUuid: tail.rootLogicalParentUuid,
       })
     } catch {
       // skip unreadable files

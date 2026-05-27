@@ -1076,7 +1076,13 @@ async function handleInput(
       activeTurnId: generateTurnId(),
       currentSessionId: forkResult.sessionId,
       compactLogicalParentUuid: null,
-      latestMetadata: {},
+      latestMetadata: {
+        sessionState: {
+          forkSourceSessionId: forkResult.forkSourceSessionId,
+          forkSourceTipUuid: forkResult.forkSourceTipUuid,
+          rootLogicalParentUuid: forkResult.rootLogicalParentUuid ?? undefined,
+        },
+      },
     }
     args.circuitBreaker = new CircuitBreakerStore()
     state.transcriptScrollOffset = 0
