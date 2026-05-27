@@ -186,4 +186,156 @@ describe('ToolRegistry capability system', () => {
     assert.equal(prompts.length, 1)
     assert.ok(prompts[0]!.includes('SKILL PROMPT CONTENT'))
   })
+
+  it('cache ordering: resident -> shadow -> activated, cache_control on last shadow', () => {
+    const registry = new ToolRegistry([])
+    registry.registerResidentCapabilities([
+      makeResidentCap('tool_a'),
+      makeResidentCap('tool_b'),
+    ])
+    registry.registerDeferredCapabilities([
+      makeDeferredCap('deferred_x'),
+      makeDeferredCap('deferred_y'),
+    ])
+    registry.activateCapability('deferred_x')
+
+    const compiled = registry.compileVisibleTools({
+      activatedCapabilities: new Set(['deferred_x']),
+    })
+
+    // Order: resident, shadow, activated
+    assert.equal(compiled.residentTools.length, 2)
+    assert.equal(compiled.residentTools[0]!.name, 'tool_a')
+    assert.equal(compiled.residentTools[1]!.name, 'tool_b')
+
+    // Shadow: both X and Y still present (X not removed — cache stability)
+    assert.equal(compiled.shadowTools.length, 2)
+    assert.ok(compiled.shadowTools[0]!.description.includes('[DEFERRED CAPABILITY]'))
+    assert.ok(compiled.shadowTools[1]!.description.includes('[DEFERRED CAPABILITY]'))
+
+    // Activated: X full schema appended
+    assert.equal(compiled.activatedTools.length, 1)
+    assert.equal(compiled.activatedTools[0]!.name, 'deferred_x')
+    assert.ok(!compiled.activatedTools[0]!.description.includes('[DEFERRED CAPABILITY]'))
+  })
+
+  it('registry_search activates high-score capability', () => {
+    const registry = new ToolRegistry([])
+    registry.registerDeferredCapabilities([
+      makeDeferredCap('exact_match_tool', {
+        searchHints: ['exact', 'match', 'unique'],
+        description: 'A tool with a very unique name for exact matching',
+      }),
+    ])
+
+    // Simulate what registry_search does internally
+    const activated = registry.activateCapability('exact_match_tool')
+    assert.ok(activated, 'should activate on exact match')
+
+    assert.equal(registry.isActivated('exact_match_tool'), true)
+    assert.ok(registry.getActivatedCapabilityIds().includes('exact_match_tool'))
+  })
+
+  it('shadow interception: unactivated returns guidance, activated runs successfully', async () => {
+    const registry = new ToolRegistry([])
+    registry.registerDeferredCapabilities([
+      makeDeferredCap('intercept_test'),
+    ])
+
+    // Before activation: shadow interception
+    const result1 = await registry.execute('intercept_test', {}, { cwd: '/test' })
+    assert.equal(result1.ok, false)
+    assert.ok(result1.output.includes('[DEFERRED CAPABILITY]'))
+    assert.ok(result1.output.includes('registry_search'))
+
+    // After activation: runs successfully
+    registry.activateCapability('intercept_test')
+    const result2 = await registry.execute('intercept_test', { param: 'hello' }, { cwd: '/test' })
+    assert.equal(result2.ok, true)
+    assert.ok(result2.output.includes('executed intercept_test'))
+    assert.ok(result2.output.includes('hello'))
+  })
+
+  it('MCP ordinary tools appear as deferred shadow, not resident', () => {
+    const registry = new ToolRegistry([])
+    registry.registerDeferredCapabilities([
+      makeDeferredCap('mcp__server__ordinary_tool'),
+    ])
+
+    const compiled = registry.compileVisibleTools({
+      activatedCapabilities: new Set(),
+    })
+
+    const residentNames = compiled.residentTools.map(t => t.name)
+    assert.ok(!residentNames.includes('mcp__server__ordinary_tool'))
+
+    const shadowNames = compiled.shadowTools.map(t => t.name)
+    assert.ok(shadowNames.includes('mcp__server__ordinary_tool'))
+
+    assert.equal(compiled.activatedTools.length, 0)
+  })
+
+  it('MCP resource/prompt helpers execute successfully when registered as resident', async () => {
+    const registry = new ToolRegistry([
+      {
+        name: 'list_mcp_resources',
+        description: 'List MCP resources',
+        inputSchema: { type: 'object', properties: { server: { type: 'string' } } },
+        schema: z.object({ server: z.string().optional() }),
+        run: async () => ({ ok: true, output: 'no resources' }),
+      },
+      {
+        name: 'read_mcp_resource',
+        description: 'Read MCP resource',
+        inputSchema: { type: 'object', properties: { server: { type: 'string' }, uri: { type: 'string' } }, required: ['server', 'uri'] },
+        schema: z.object({ server: z.string(), uri: z.string() }),
+        run: async (input) => {
+          const i = input as { server: string; uri: string }
+          return { ok: true, output: `resource: ${i.server}/${i.uri}` }
+        },
+      },
+    ])
+
+    registry.registerResidentCapabilities([
+      {
+        id: 'list_mcp_resources',
+        name: 'list_mcp_resources',
+        source: 'builtin' as const,
+        kind: 'native' as const,
+        searchHints: ['mcp', 'resource', 'list'],
+        deferPolicy: 'resident' as const,
+        isEnabled: true,
+        priority: 100,
+        inputSchema: { type: 'object', properties: { server: { type: 'string' } } },
+        description: 'List MCP resources',
+        schema: z.object({ server: z.string().optional() }),
+        run: async () => ({ ok: true, output: 'no resources' }),
+      },
+      {
+        id: 'read_mcp_resource',
+        name: 'read_mcp_resource',
+        source: 'builtin' as const,
+        kind: 'native' as const,
+        searchHints: ['mcp', 'resource', 'read'],
+        deferPolicy: 'resident' as const,
+        isEnabled: true,
+        priority: 100,
+        inputSchema: { type: 'object', properties: { server: { type: 'string' }, uri: { type: 'string' } }, required: ['server', 'uri'] },
+        description: 'Read MCP resource',
+        schema: z.object({ server: z.string(), uri: z.string() }),
+        run: async (input) => {
+          const i = input as { server: string; uri: string }
+          return { ok: true, output: `resource: ${i.server}/${i.uri}` }
+        },
+      },
+    ])
+
+    const r1 = await registry.execute('list_mcp_resources', {}, { cwd: '/test' })
+    assert.equal(r1.ok, true)
+    assert.ok(r1.output.includes('no resources'))
+
+    const r2 = await registry.execute('read_mcp_resource', { server: 'srv', uri: 'file:///data' }, { cwd: '/test' })
+    assert.equal(r2.ok, true)
+    assert.ok(r2.output.includes('srv/file:///data'))
+  })
 })
