@@ -412,10 +412,13 @@ async function scanResumeBoundary(filePath: string): Promise<{
 
   const readSize = Math.min(stats.size, RESUME_TAIL_SCAN_BYTES)
   const byteOffset = Math.max(0, stats.size - readSize)
-  const fd = await open(filePath, 'r')
+  const fh = await open(filePath, 'r')
   const buf = Buffer.alloc(readSize)
-  await fd.read(buf, 0, readSize, byteOffset)
-  await fd.close()
+  try {
+    await fh.read(buf, 0, readSize, byteOffset)
+  } finally {
+    await fh.close()
+  }
 
   const rawText = buf.toString('utf8')
   let lines = rawText.split('\n')
@@ -713,10 +716,13 @@ export async function loadSession(
     // Phase 2: read from boundary byte offset to EOF, parse only those bytes
     const fileStats = await stat(filePath)
     const readSize = fileStats.size - startByteOffset
-    const fd = await open(filePath, 'r')
+    const fh = await open(filePath, 'r')
     const buf = Buffer.alloc(readSize)
-    await fd.read(buf, 0, readSize, startByteOffset)
-    await fd.close()
+    try {
+      await fh.read(buf, 0, readSize, startByteOffset)
+    } finally {
+      await fh.close()
+    }
 
     const rawText = buf.toString('utf8')
     const lines = rawText.split('\n').filter(l => l.trim().length > 0)
@@ -1173,27 +1179,26 @@ async function loadForkAncestors(
   // Load source session entries directly and trace ancestors up to fork point
   try {
     const sourceFilePath = sessionFilePath(cwd, forkSourceSessionId)
-    const sourceContent = await readFile(sourceFilePath, 'utf8')
-    const sourceLines = sourceContent.trim().split('\n').filter(Boolean)
+
+    const scan = await scanResumeBoundary(sourceFilePath)
+
+    const sourceStats = await stat(sourceFilePath)
+    const sourceReadSize = sourceStats.size - scan.startByteOffset
+    const fh = await open(sourceFilePath, 'r')
+    const sourceBuf = Buffer.alloc(sourceReadSize)
+    try {
+      await fh.read(sourceBuf, 0, sourceReadSize, scan.startByteOffset)
+    } finally {
+      await fh.close()
+    }
+
+    const sourceRawText = sourceBuf.toString('utf8')
+    const sourceLines = sourceRawText.split('\n').filter(l => l.trim().length > 0)
 
     if (sourceLines.length === 0) return { ancestorMessages: [], forkRootMeta: rootMeta }
 
     if (hasLegacyEvents(sourceLines)) {
       return { ancestorMessages: [], forkRootMeta: rootMeta }
-    }
-
-    // Scan for compact boundary in source (tail-first)
-    let sourceBoundaryIndex = 0
-    for (let i = sourceLines.length - 1; i >= 0; i--) {
-      const entry = parseEntry(sourceLines[i]!)
-      if (
-        entry?.entryKind === 'message' &&
-        (entry as MessageEntry).isCompactBoundary &&
-        entry.parentUuid === null
-      ) {
-        sourceBoundaryIndex = i
-        break
-      }
     }
 
     const sourceEntries: SessionEntry[] = []
@@ -1204,7 +1209,7 @@ async function loadForkAncestors(
 
     if (sourceEntries.length === 0) return { ancestorMessages: [], forkRootMeta: rootMeta }
 
-    const sourceIndex = buildDagIndex(sourceEntries, sourceBoundaryIndex)
+    const sourceIndex = buildDagIndex(sourceEntries, 0)
 
     // Trace the trunk from the fork point (not the current tip of the source)
     const { trunk: ancestorTrunk } = traceTrunk(sourceIndex, forkSourceTipUuid)
