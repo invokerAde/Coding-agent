@@ -190,12 +190,16 @@ export async function tryHandleLocalCommand(
       return 'No skills discovered. Add skills under ~/.mini-code/skills/<name>/SKILL.md, .mini-code/skills/<name>/SKILL.md, .claude/skills/<name>/SKILL.md, or ~/.claude/skills/<name>/SKILL.md.'
     }
 
-    return skills
-      .map(
-        skill =>
-          `${skill.name}  ${skill.description}  [${skill.source}]`,
-      )
-      .join('\n')
+    const lines = skills.map(
+      skill =>
+        `${skill.name}  ${skill.description}  [${skill.source}]`,
+    )
+
+    lines.push('')
+    lines.push('Skills are now activated via registry_search instead of load_skill.')
+    lines.push('Use registry_search with a description of what you want to accomplish.')
+
+    return lines.join('\n')
   }
 
   if (input === '/mcp') {

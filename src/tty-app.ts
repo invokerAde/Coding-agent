@@ -1101,12 +1101,35 @@ async function handleInput(
   state.historyDraft = ''
 
   if (input === '/tools') {
+    const caps = args.tools.getCapabilities()
+    const resident = caps.filter(c => c.deferPolicy === 'resident')
+    const deferred = caps.filter(c => c.deferPolicy === 'deferred')
+    const activated = deferred.filter(c => args.tools.isActivated(c.id))
+    const shadow = deferred.filter(c => !args.tools.isActivated(c.id))
+
+    const lines = [
+      '## Capability Registry',
+      '',
+      `Resident tools: ${resident.length}`,
+      `  ${resident.map(c => c.name).join(', ')}`,
+      '',
+      `Deferred capabilities: ${deferred.length} total`,
+      `  Activated: ${activated.length} (${activated.map(c => c.name).join(', ') || 'none'})`,
+      `  Shadow (call registry_search to activate): ${shadow.length}`,
+    ]
+
+    if (shadow.length > 0 && shadow.length <= 20) {
+      lines.push('')
+      for (const s of shadow) {
+        lines.push(`  - ${s.name} (${s.kind}:${s.source}) — ${s.searchHints.slice(0, 3).join(', ')}`)
+      }
+    } else if (shadow.length > 20) {
+      lines.push(`  (${shadow.length} shadow capabilities — use registry_search to discover)`)
+    }
+
     pushTranscriptEntry(state, {
       kind: 'assistant',
-      body: args.tools
-        .list()
-        .map(tool => `${tool.name}: ${tool.description}`)
-        .join('\n'),
+      body: lines.join('\n'),
     })
     return false
   }
