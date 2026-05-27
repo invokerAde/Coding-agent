@@ -391,50 +391,91 @@ function findCompactBoundary(entries: SessionEntry[]): number {
   return 0
 }
 
-const RESUME_TAIL_SCAN_LINES = 200
+const RESUME_TAIL_SCAN_BYTES = 64 * 1024
 
 /**
- * Tail-first scan: find compact boundary marker near end of file.
- * Returns the line index of the boundary (or 0 if none) plus all parsed lines.
+ * Phase 1 of resume: physical tail-first scan for compact boundary marker.
+ *
+ * Reads the last N bytes of the file and scans backward for a compact
+ * boundary entry (isCompactBoundary=true, parentUuid=null).
+ *
+ * If boundary is found, returns only lines from boundary onward.
+ * Falls back to full-file read if boundary not in tail window.
  */
 async function scanResumeBoundary(filePath: string): Promise<{
   boundaryIndex: number
   totalLines: number
   allLines: string[]
 }> {
-  const content = await readFile(filePath, 'utf8')
-  const allLines = content.trim().split('\n').filter(Boolean)
-
-  if (allLines.length === 0) {
+  let stats
+  try {
+    stats = await stat(filePath)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw err
+    }
     return { boundaryIndex: 0, totalLines: 0, allLines: [] }
   }
 
-  // Scan the tail window first for the compact boundary marker
-  const scanStart = Math.max(0, allLines.length - RESUME_TAIL_SCAN_LINES)
-  for (let i = allLines.length - 1; i >= scanStart; i--) {
-    const entry = parseEntry(allLines[i]!)
+  if (stats.size === 0) {
+    return { boundaryIndex: 0, totalLines: 0, allLines: [] }
+  }
+
+  const readSize = Math.min(stats.size, RESUME_TAIL_SCAN_BYTES)
+  const byteOffset = Math.max(0, stats.size - readSize)
+  const { open } = await import('node:fs/promises')
+  const fd = await open(filePath, 'r')
+  const buf = Buffer.alloc(readSize)
+  await fd.read(buf, 0, readSize, byteOffset)
+  await fd.close()
+
+  const text = buf.toString('utf8')
+  let lines = text.split('\n')
+
+  // If we started reading mid-file, the first "line" is partial — discard it
+  if (byteOffset > 0) {
+    lines = lines.slice(1)
+  }
+
+  const cleanLines = lines.filter(l => l.trim().length > 0)
+  if (cleanLines.length === 0) {
+    return { boundaryIndex: 0, totalLines: 0, allLines: [] }
+  }
+
+  // Scan backward from tail for compact boundary
+  for (let i = cleanLines.length - 1; i >= 0; i--) {
+    const entry = parseEntry(cleanLines[i]!)
     if (
       entry?.entryKind === 'message' &&
       (entry as MessageEntry).isCompactBoundary &&
       entry.parentUuid === null
     ) {
-      return { boundaryIndex: i, totalLines: allLines.length, allLines }
+      const sliced = cleanLines.slice(i)
+      return { boundaryIndex: 0, totalLines: sliced.length, allLines: sliced }
     }
   }
 
-  // No boundary in tail — scan remaining lines
-  for (let i = scanStart - 1; i >= 0; i--) {
-    const entry = parseEntry(allLines[i]!)
-    if (
-      entry?.entryKind === 'message' &&
-      (entry as MessageEntry).isCompactBoundary &&
-      entry.parentUuid === null
-    ) {
-      return { boundaryIndex: i, totalLines: allLines.length, allLines }
+  // Boundary not in tail window — fallback to full-file read
+  if (stats.size > readSize) {
+    const content = await readFile(filePath, 'utf8')
+    const fullLines = content.split('\n').filter(l => l.trim().length > 0)
+
+    for (let i = fullLines.length - 1; i >= 0; i--) {
+      const entry = parseEntry(fullLines[i]!)
+      if (
+        entry?.entryKind === 'message' &&
+        (entry as MessageEntry).isCompactBoundary &&
+        entry.parentUuid === null
+      ) {
+        const sliced = fullLines.slice(i)
+        return { boundaryIndex: 0, totalLines: sliced.length, allLines: sliced }
+      }
     }
+    return { boundaryIndex: 0, totalLines: fullLines.length, allLines: fullLines }
   }
 
-  return { boundaryIndex: 0, totalLines: allLines.length, allLines }
+  // File fits in tail window, no boundary found
+  return { boundaryIndex: 0, totalLines: cleanLines.length, allLines: cleanLines }
 }
 
 function buildDagIndex(entries: SessionEntry[], startIndex: number): DagIndex {
@@ -508,27 +549,58 @@ function findActiveTip(index: DagIndex): {
 const MAX_HEALING_DEPTH = 5
 
 /**
- * Try to find a valid ancestor via logicalParentUuid when parentUuid is broken.
- * Only heals within the index (doesn't cross compact boundaries).
+ * Walk the logicalParentUuid chain to find a valid ancestor when parentUuid
+ * is broken. Iterates up to MAX_HEALING_DEPTH hops.
+ *
+ * Stops at compact boundaries (isCompactBoundary=true, parentUuid=null).
  */
 function findHealingAncestor(
   index: DagIndex,
   entry: SessionEntry,
-): SessionEntry | null {
-  const logicalParent = (entry as MessageEntry).logicalParentUuid
-  if (!logicalParent) return null
+): { ancestor: SessionEntry | null; healedHops: number } {
+  let current = entry
+  let hops = 0
 
-  const ancestor = index.nodeById.get(logicalParent)
-  if (ancestor) return ancestor
+  while (hops < MAX_HEALING_DEPTH) {
+    const logicalParent = (current as MessageEntry).logicalParentUuid
+    if (!logicalParent) return { ancestor: null, healedHops: hops }
 
-  return null
+    const ancestor = index.nodeById.get(logicalParent)
+    if (!ancestor) return { ancestor: null, healedHops: hops }
+
+    hops++
+
+    // Non-penetration: stop at compact boundary
+    if (
+      ancestor.entryKind === 'message' &&
+      (ancestor as MessageEntry).isCompactBoundary &&
+      ancestor.parentUuid === null
+    ) {
+      return { ancestor: null, healedHops: hops }
+    }
+
+    // Valid reattachment point: this ancestor has a reachable parentUuid
+    if (ancestor.parentUuid && index.nodeById.has(ancestor.parentUuid)) {
+      return { ancestor, healedHops: hops }
+    }
+
+    // ancestor's own parentUuid is also broken — keep walking upward
+    current = ancestor
+  }
+
+  return { ancestor: null, healedHops: hops }
 }
 
-function traceTrunk(index: DagIndex, tipUuid: string): SessionEntry[] {
+function traceTrunk(index: DagIndex, tipUuid: string): {
+  trunk: SessionEntry[]
+  wasTruncated: boolean
+  healedHops: number
+} {
   const trunk: SessionEntry[] = []
   let currentUuid: string | null = tipUuid
   const visited = new Set<string>()
-  let truncated = false
+  let wasTruncated = false
+  let totalHealedHops = 0
 
   while (currentUuid && !visited.has(currentUuid)) {
     visited.add(currentUuid)
@@ -539,14 +611,14 @@ function traceTrunk(index: DagIndex, tipUuid: string): SessionEntry[] {
     const nextUuid = entry.parentUuid
 
     if (nextUuid && !index.nodeById.has(nextUuid)) {
-      // parentUuid broken — try logicalParentUuid healing
-      const healedAncestor = findHealingAncestor(index, entry)
-      if (healedAncestor) {
-        currentUuid = healedAncestor.uuid
+      // parentUuid broken — try multi-hop logicalParentUuid healing
+      const { ancestor, healedHops } = findHealingAncestor(index, entry)
+      totalHealedHops += healedHops
+      if (ancestor) {
+        currentUuid = ancestor.uuid
         continue
       }
-      // Can't heal — stop here
-      truncated = true
+      wasTruncated = true
       break
     }
 
@@ -554,7 +626,7 @@ function traceTrunk(index: DagIndex, tipUuid: string): SessionEntry[] {
   }
 
   trunk.reverse()
-  return trunk
+  return { trunk, wasTruncated, healedHops: totalHealedHops }
 }
 
 function stitchSiblings(
@@ -655,7 +727,7 @@ export async function loadSession(
 
     if (allEntries.length === 0) return { ok: false, reason: 'empty' }
 
-    const index = buildDagIndex(allEntries, boundaryIndex)
+    const index = buildDagIndex(allEntries, 0)
 
     // Check if this is a fork session — if so, load ancestor context from source
     let ancestorMessages: ChatMessage[] = []
@@ -680,7 +752,7 @@ export async function loadSession(
       }
     }
 
-    const trunk = traceTrunk(index, effectiveTipUuid)
+    const { trunk, wasTruncated, healedHops } = traceTrunk(index, effectiveTipUuid)
     const stitched = stitchSiblings(trunk, index)
 
     const messages: ChatMessage[] = []
@@ -703,6 +775,14 @@ export async function loadSession(
       } as ChatMessage)
     }
 
+    if (wasTruncated) {
+      messages.push({
+        role: 'user',
+        content:
+          '[System: Session recovery was partial because part of the DAG ancestor chain could not be reconstructed. Continue using the reachable context only.]',
+      } as ChatMessage)
+    }
+
     // Prepend fork ancestor messages before current session messages
     const allMessages = [...ancestorMessages, ...messages]
 
@@ -721,6 +801,8 @@ export async function loadSession(
         trunkLength: trunk.length,
         stitchedSiblings: stitched.length - trunk.length,
         midTurnContinuation,
+        wasTruncated,
+        healedHops,
       },
     }
   } catch {
@@ -936,7 +1018,11 @@ export async function reAppendSessionMetadata(
     latestTip: string | null
     lastActiveTurn: string
     breaker?: CircuitBreakerState
-    forkSourceInfo?: { sessionId: string; tipUuid: string } | null
+    forkSourceInfo?: {
+      sessionId: string
+      tipUuid: string
+      rootLogicalParentUuid?: string | null
+    } | null
     envState?: EnvStatePayload
   },
 ): Promise<void> {
@@ -949,6 +1035,8 @@ export async function reAppendSessionMetadata(
     return // Don't create a file just for metadata
   }
 
+  const lastUuid = await readLastEntryUuid(filePath)
+
   const sessionStatePayload: Record<string, unknown> = {
     latestTip: state.latestTip ?? undefined,
     lastActiveTurn: state.lastActiveTurn,
@@ -960,11 +1048,14 @@ export async function reAppendSessionMetadata(
   if (state.forkSourceInfo) {
     sessionStatePayload['forkSourceSessionId'] = state.forkSourceInfo.sessionId
     sessionStatePayload['forkSourceTipUuid'] = state.forkSourceInfo.tipUuid
+    if (state.forkSourceInfo.rootLogicalParentUuid !== undefined) {
+      sessionStatePayload['rootLogicalParentUuid'] = state.forkSourceInfo.rootLogicalParentUuid
+    }
   }
 
   // Write session_state
   await appendMetadataEntry(cwd, sessionId, {
-    parentUuid: null,
+    parentUuid: lastUuid,
     metaType: 'session_state',
     payload: sessionStatePayload,
   })
@@ -972,7 +1063,7 @@ export async function reAppendSessionMetadata(
   // Write env_state if provided
   if (state.envState) {
     await appendMetadataEntry(cwd, sessionId, {
-      parentUuid: null,
+      parentUuid: lastUuid,
       metaType: 'env_state',
       payload: state.envState as Record<string, unknown>,
     })
@@ -1103,7 +1194,7 @@ async function loadForkAncestors(
     const sourceIndex = buildDagIndex(sourceEntries, sourceBoundaryIndex)
 
     // Trace the trunk from the fork point (not the current tip of the source)
-    const ancestorTrunk = traceTrunk(sourceIndex, forkSourceTipUuid)
+    const { trunk: ancestorTrunk } = traceTrunk(sourceIndex, forkSourceTipUuid)
     const ancestorStitched = stitchSiblings(ancestorTrunk, sourceIndex)
 
     const ancestorMessages: ChatMessage[] = []
