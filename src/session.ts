@@ -91,6 +91,70 @@ export function parseEntry(line: string): SessionEntry | null {
   }
 }
 
+async function readLastEntryUuid(filePath: string): Promise<string | null> {
+  try {
+    const content = await readFile(filePath, 'utf8')
+    const lines = content.trim().split('\n').filter(Boolean)
+    if (lines.length === 0) return null
+    const entry = parseEntry(lines[lines.length - 1]!)
+    return entry?.uuid ?? null
+  } catch {
+    return null
+  }
+}
+
+export async function appendEntry(
+  cwd: string,
+  sessionId: string,
+  entry: SessionEntry,
+): Promise<void> {
+  const dir = projectDir(cwd)
+  const filePath = sessionFilePath(cwd, sessionId)
+  await mkdir(dir, { recursive: true })
+  await appendFile(filePath, serializeEntry(entry) + '\n', 'utf8')
+}
+
+export async function appendMessageEntry(
+  cwd: string,
+  sessionId: string,
+  params: {
+    parentUuid: string | null
+    turnId: string
+    role: MessageEntryRole
+    message: ChatMessage
+    logicalParentUuid?: string | null
+    isCompactBoundary?: boolean
+  },
+): Promise<string> {
+  const entry = createMessageEntry({
+    sessionId,
+    cwd,
+    ...params,
+  })
+  await appendEntry(cwd, sessionId, entry)
+  return entry.uuid
+}
+
+export async function appendMetadataEntry(
+  cwd: string,
+  sessionId: string,
+  params: {
+    parentUuid: string | null
+    metaType: MetaType
+    payload: Record<string, unknown>
+  },
+): Promise<string> {
+  const entry = createMetadataEntry({
+    sessionId,
+    cwd,
+    parentUuid: params.parentUuid,
+    metaType: params.metaType,
+    payload: params.payload,
+  })
+  await appendEntry(cwd, sessionId, entry)
+  return entry.uuid
+}
+
 const MAX_TITLE_LENGTH = 60
 
 // Legacy event types that signal an old-format session
@@ -242,6 +306,9 @@ async function readExistingEventUuids(filePath: string): Promise<Set<string>> {
   }
 }
 
+/**
+ * @deprecated Use appendMessageEntry() for DAG-based persistence.
+ */
 export async function saveSession(
   cwd: string,
   sessionId: string,
