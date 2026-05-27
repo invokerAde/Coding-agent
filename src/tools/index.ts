@@ -157,6 +157,30 @@ export async function hydrateMcpTools(args: {
 
   // Register MCP tools as deferred capabilities (not full tools)
   args.tools.registerDeferredCapabilities(mcp.capabilities)
+
+  // Register MCP resource/prompt helper tools as resident.
+  // These are meta-tools (list_mcp_resources, read_mcp_resource,
+  // list_mcp_prompts, get_mcp_prompt) for reading server-provided
+  // resources and prompts, NOT the actual MCP server tools.
+  if (mcp.tools.length > 0) {
+    args.tools.addTools(mcp.tools)
+    const mcpHelperCapabilities: OperationalCapability[] = mcp.tools.map(tool => ({
+      id: tool.name,
+      name: tool.name,
+      source: 'builtin' as const,
+      kind: 'native' as const,
+      searchHints: ['mcp', 'resource', 'prompt', tool.name],
+      deferPolicy: 'resident' as const,
+      isEnabled: true,
+      priority: PRIORITY_NATIVE,
+      inputSchema: tool.inputSchema,
+      description: tool.description,
+      schema: tool.schema,
+      run: tool.run as (input: unknown, context: ToolContext) => Promise<ToolResult>,
+    }))
+    args.tools.registerResidentCapabilities(mcpHelperCapabilities)
+  }
+
   args.tools.setMcpServers(mcp.servers)
   args.tools.addDisposer(mcp.dispose)
 }
