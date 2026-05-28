@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import type { OperationalCapability } from './tool.js'
 import { isEnoentError } from './utils/errors.js'
+import { generateAutoHints } from './utils/search-hints.js'
 
 export type SkillSummary = {
   name: string
@@ -48,29 +49,6 @@ function extractDescription(markdown: string): string {
 }
 
 // ── Search Hints Extraction ──
-
-const SKILL_HINT_STOP_WORDS = new Set([
-  'a', 'an', 'the', 'is', 'are', 'was', 'were', 'be', 'been',
-  'being', 'have', 'has', 'had', 'do', 'does', 'did', 'will',
-  'would', 'could', 'should', 'may', 'might', 'can', 'shall',
-  'to', 'of', 'in', 'for', 'on', 'with', 'at', 'by', 'from',
-  'as', 'into', 'through', 'during', 'before', 'after',
-  'i', 'me', 'my', 'we', 'our', 'you', 'your', 'he', 'she',
-  'it', 'its', 'they', 'them', 'their', 'this', 'that', 'these',
-  'those', 'and', 'but', 'or', 'nor', 'not', 'so', 'if', 'then',
-  'than', 'too', 'very', 'just', 'about', 'also', 'use', 'when',
-  'how', 'what', 'where', 'which', 'who', 'why', 'all', 'each',
-  'every', 'any', 'some', 'no', 'other', 'only', 'more', 'most',
-  'new', 'old', 'good', 'bad', 'big', 'small', 'high', 'low',
-])
-
-function tokenizeSkillText(text: string): string[] {
-  return text
-    .toLowerCase()
-    .replace(/[^a-z0-9_\-+\s]/g, ' ')
-    .split(/\s+/)
-    .filter(t => t.length > 1 && !SKILL_HINT_STOP_WORDS.has(t))
-}
 
 /**
  * Extract explicit search hints from skill markdown content.
@@ -130,53 +108,16 @@ export function generateFallbackHints(
   description: string,
   content: string,
 ): string[] {
-  const nameParts = new Set<string>()
-
-  // Split name on common separators
-  for (const part of name.toLowerCase().split(/[_\-\s.]+/)) {
-    if (part.length > 1 && !SKILL_HINT_STOP_WORDS.has(part)) {
-      nameParts.add(part)
-    }
-  }
-
-  // Also split camelCase
-  const camelParts = name.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase().split(/\s+/)
-  for (const part of camelParts) {
-    if (part.length > 1 && !SKILL_HINT_STOP_WORDS.has(part)) {
-      nameParts.add(part)
-    }
-  }
-
-  const hints: string[] = [...nameParts]
-
-  // Extract from description
-  const descTokens = tokenizeSkillText(description)
-  for (const t of descTokens) {
-    if (!nameParts.has(t) && hints.length < 8) {
-      hints.push(t)
-    }
-  }
-
-  // Extract from first paragraph of content (after any frontmatter)
+  // Strip frontmatter from content for body extraction
   let bodyContent = content.replace(/\r\n/g, '\n')
-  // Strip frontmatter
   bodyContent = bodyContent.replace(/^---\n[\s\S]*?\n---\n?/, '')
-  // Get first non-heading paragraph
+  // Get first non-heading paragraph as extra text source
   const firstPara = bodyContent
     .split('\n\n')
     .map(b => b.trim())
     .find(b => b.length > 0 && !b.startsWith('#') && !b.startsWith('>'))
 
-  if (firstPara) {
-    const paraTokens = tokenizeSkillText(firstPara)
-    for (const t of paraTokens) {
-      if (!nameParts.has(t) && !hints.includes(t) && hints.length < 8) {
-        hints.push(t)
-      }
-    }
-  }
-
-  return hints.slice(0, 8)
+  return generateAutoHints(name, description, firstPara)
 }
 
 // ── Skill to Capability Conversion ──

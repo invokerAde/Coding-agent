@@ -7,6 +7,7 @@ import { readMcpTokensFile } from './config.js'
 import type { McpServerConfig } from './config.js'
 import type { OperationalCapability, ToolDefinition, ToolResult } from './tool.js'
 import { getErrorCode } from './utils/errors.js'
+import { generateAutoHints } from './utils/search-hints.js'
 
 type JsonRpcMessage = {
   jsonrpc: '2.0'
@@ -977,27 +978,9 @@ function buildMcpSearchHints(
   serverName: string,
   descriptor: { name: string; description?: string },
 ): string[] {
-  const hints: string[] = []
-  // Add server name parts
-  for (const part of serverName.toLowerCase().split(/[_\-\s]+/)) {
-    if (part.length > 1) hints.push(part)
-  }
-  // Add tool name parts
-  for (const part of descriptor.name.toLowerCase().split(/[_\-\s]+/)) {
-    if (part.length > 1 && !hints.includes(part)) hints.push(part)
-  }
-  // Add description keywords
-  if (descriptor.description) {
-    const descTokens = descriptor.description
-      .toLowerCase()
-      .replace(/[^a-z0-9_\-\s]/g, ' ')
-      .split(/\s+/)
-      .filter(t => t.length > 3)
-    for (const t of descTokens) {
-      if (!hints.includes(t)) hints.push(t)
-    }
-  }
-  return hints.slice(0, 8)
+  const desc = descriptor.description?.trim()
+  if (!desc) return []
+  return generateAutoHints(descriptor.name, desc)
 }
 
 export async function createMcpBackedTools(args: {

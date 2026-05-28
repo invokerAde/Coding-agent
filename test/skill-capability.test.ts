@@ -59,27 +59,40 @@ describe('skill capability conversion', () => {
     assert.equal(hints, null)
   })
 
-  it('generateFallbackHints includes name parts', () => {
+  it('generateFallbackHints does NOT include name tokens', () => {
     const hints = generateFallbackHints(
       'git-commit-helper',
-      'Helps with git commits and branch management',
-      '# Git Commit Helper\n\nThis skill assists with crafting meaningful git commit messages.',
+      'Helps craft meaningful git commit messages following conventional commit standards',
+      '# Git Commit Helper\n\nThis skill assists with crafting meaningful git commit messages following conventional commit standards.',
     )
 
-    assert.ok(hints.includes('git'))
-    assert.ok(hints.includes('commit'))
-    assert.ok(hints.includes('helper'))
-    assert.ok(hints.length >= 3)
-    assert.ok(hints.length <= 8)
+    // Name tokens 'git', 'commit', 'helper' must NOT appear as hints
+    assert.ok(!hints.includes('git'), 'should not include name token "git"')
+    assert.ok(!hints.includes('commit'), 'should not include name token "commit"')
+    assert.ok(!hints.includes('helper'), 'should not include name token "helper"')
   })
 
-  it('generateFallbackHints outputs 3-8 hints', () => {
+  it('generateFallbackHints produces non-empty hints from descriptive text', () => {
     const hints = generateFallbackHints(
-      'short',
-      'A very minimal description',
-      '# Content\n\nBare minimum.',
+      'docker-deploy',
+      'Deploy containerized applications to production environments',
+      '# Docker Deploy\n\nHandles container deployment workflows.',
     )
-    assert.ok(hints.length <= 8)
+
+    assert.ok(hints.length > 0, 'should produce hints from description')
+    assert.ok(!hints.includes('docker'), 'should not include name token "docker"')
+    assert.ok(!hints.includes('deploy'), 'should not include name token "deploy"')
+  })
+
+  it('generateFallbackHints can return empty for weak content', () => {
+    const hints = generateFallbackHints(
+      'obscure-name',
+      'Does things.',
+      '# Content\n\nBare.',
+    )
+    // Weak description + weak content → may return empty
+    // This is acceptable — name matching is handled by tool-search scoring
+    assert.ok(Array.isArray(hints))
   })
 
   it('skillToCapability with content produces instructionPrompt', () => {
@@ -96,7 +109,6 @@ describe('skill capability conversion', () => {
     assert.equal(cap.id, 'demo-skill')
     assert.equal(cap.kind, 'skill')
     assert.equal(cap.deferPolicy, 'deferred')
-    assert.ok(cap.searchHints.length > 0)
     assert.ok(cap.instructionPrompt, 'instructionPrompt should be set when content exists')
     assert.ok(cap.instructionPrompt!.includes('[ACTIVATED SKILL: demo-skill]'))
     assert.ok(cap.instructionPrompt!.includes('This is the full SKILL.md body.'))

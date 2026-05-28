@@ -16,6 +16,7 @@ import { webFetchTool } from './web-fetch.js'
 import { webSearchTool } from './web-search.js'
 import { writeFileTool } from './write-file.js'
 import { createRegistrySearchTool } from './registry-search.js'
+import { generateAutoHints } from '../utils/search-hints.js'
 
 function summarizeServerEndpoint(config: McpServerConfig): string {
   const remoteUrl = config.url?.trim()
@@ -119,30 +120,7 @@ export async function createDefaultToolRegistry(args: {
 }
 
 function buildNativeSearchHints(name: string, description: string): string[] {
-  // Pre-defined hints for each native tool
-  const known: Record<string, string[]> = {
-    ask_user: ['ask', 'question', 'user', 'clarify', 'prompt', 'input'],
-    list_files: ['list', 'directory', 'files', 'ls', 'folder', 'structure'],
-    grep_files: ['grep', 'search', 'code', 'find', 'pattern', 'regex', 'content'],
-    read_file: ['read', 'file', 'view', 'open', 'content', 'cat'],
-    write_file: ['write', 'file', 'create', 'save', 'output'],
-    modify_file: ['modify', 'edit', 'change', 'line', 'replace', 'update'],
-    edit_file: ['edit', 'search', 'replace', 'find', 'string', 'substitute'],
-    patch_file: ['patch', 'diff', 'unified', 'apply', 'hunk'],
-    run_command: ['run', 'command', 'shell', 'bash', 'execute', 'terminal', 'build', 'test', 'npm', 'git'],
-    web_fetch: ['fetch', 'web', 'http', 'url', 'download', 'page'],
-    web_search: ['search', 'web', 'internet', 'find', 'google', 'query'],
-  }
-  if (known[name]) return known[name]!
-
-  const tokens = new Set<string>()
-  for (const t of name.toLowerCase().split(/[_\-\s]+/)) {
-    if (t.length > 1) tokens.add(t)
-  }
-  for (const t of description.toLowerCase().split(/\s+/)) {
-    if (t.length > 3 && !tokens.has(t)) tokens.add(t)
-  }
-  return [...tokens].slice(0, 8)
+  return generateAutoHints(name, description)
 }
 
 export async function hydrateMcpTools(args: {
