@@ -59,7 +59,8 @@ function wordBoundaryMatch(term: string, text: string): boolean {
  *    - Description word-boundary match: +2 per term
  *    - Full-name fallback: +3 per term (only if above dimensions contribute 0)
  *    - +term mandatory filter: if any mandatory term is absent, score = 0
- * 5. Stable sort: score desc → priority desc → name asc, truncate to topK
+ * 5. Dynamic elimination: filter results below threshold (scoringTerms * 18 * 0.8)
+ * 6. Stable sort: score desc → priority desc → name asc, truncate to topK
  */
 export function searchCapabilities(
   capabilities: OperationalCapability[],
@@ -220,12 +221,17 @@ export function searchCapabilities(
     }
   }
 
+  // Dynamic elimination threshold: per-term max from strongest single dimension (MCP name exact 12) * 0.8
+  const PER_TERM_MAX = 12
+  const threshold = Math.ceil(scoringTerms.length * PER_TERM_MAX * 0.8)
+  const qualified = results.filter(r => r.score >= threshold)
+
   // Stable sort: score desc → priority desc → name asc
-  results.sort((a, b) => {
+  qualified.sort((a, b) => {
     if (b.score !== a.score) return b.score - a.score
     if (b.capability.priority !== a.capability.priority) return b.capability.priority - a.capability.priority
     return a.capability.name.localeCompare(b.capability.name)
   })
 
-  return results.slice(0, topK)
+  return qualified.slice(0, topK)
 }

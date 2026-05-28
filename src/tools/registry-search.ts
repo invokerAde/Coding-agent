@@ -51,42 +51,21 @@ export function createRegistrySearchTool(getRegistry: () => ToolRegistry): ToolD
         }
       }
 
-      // Auto-activate top result if score >= 80 (strong match)
-      const activated: string[] = []
-      if (results[0]!.score >= 80) {
-        const activatedCap = registry.activateCapability(results[0]!.capability.id)
-        if (activatedCap) {
-          activated.push(results[0]!.capability.id)
-        }
-      }
+      // Single-result activation: dynamic threshold already filtered;
+      // the top result always qualifies — activate it directly.
+      const top = results[0]!
+      const cap = top.capability
+      registry.activateCapability(cap.id)
 
       const lines: string[] = [
-        `Found ${results.length} matching capabilities (query: "${input.query}"):`,
-        '',
+        `Activated: ${cap.name} (${cap.kind}:${cap.source}) score=${top.score}`,
+        `  ${cap.description.slice(0, 120)}`,
       ]
-
-      for (let i = 0; i < results.length; i++) {
-        const r = results[i]!
-        const cap = r.capability
-        const marker = activated.includes(cap.id) ? ' [ACTIVATED]' : ''
-        lines.push(
-          `${i + 1}. ${cap.name} (${cap.kind}:${cap.source}) score=${r.score}${marker}`,
-        )
-        lines.push(`   ${cap.description.slice(0, 120)}`)
-        if (cap.searchHints.length > 0) {
-          lines.push(`   hints: ${cap.searchHints.slice(0, 5).join(', ')}`)
-        }
-        if (cap.whenToUse) {
-          lines.push(`   when to use: ${cap.whenToUse}`)
-        }
-        lines.push('')
+      if (cap.searchHints.length > 0) {
+        lines.push(`  hints: ${cap.searchHints.slice(0, 5).join(', ')}`)
       }
-
-      if (activated.length === 0 && results[0]!.score >= 50) {
-        lines.push(
-          `Top result confidence is moderate (score=${results[0]!.score}). ` +
-          `To activate "${results[0]!.capability.name}", call registry_search with a more specific query.`,
-        )
+      if (cap.whenToUse) {
+        lines.push(`  when to use: ${cap.whenToUse}`)
       }
 
       return { ok: true, output: lines.join('\n') }
