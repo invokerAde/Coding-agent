@@ -221,8 +221,8 @@ export function searchCapabilities(
     }
   }
 
-  // Dynamic elimination threshold: per-term theoretical max (MCP name 12 + hints 4 + desc 2) * 0.8
-  const PER_TERM_MAX = 18
+  // Dynamic elimination threshold: per-term max (MCP name exact 12) * 0.8
+  const PER_TERM_MAX = 12
   const threshold = Math.ceil(scoringTerms.length * PER_TERM_MAX * 0.8)
   const qualified = results.filter(r => r.score >= threshold)
 

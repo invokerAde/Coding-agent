@@ -304,11 +304,11 @@ describe('searchCapabilities', () => {
       makeCap({ name: 'target_strong', id: 'strong', priority: 50, searchHints: ['target'], description: 'target processing tool' }),
       makeCap({ name: 'target_weak', id: 'weak', priority: 50, searchHints: ['target'], description: '' }),
     ]
-    // strong: name 10 + hints 4 + desc 2 = 16
-    // weak: name 10 + hints 4 = 14 < 15 → filtered!
-    // Only strong passes
+    // strong: name 10 + hints 4 + desc 2 = 16, weak: name 10 + hints 4 = 14
+    // threshold = ceil(1 * 12 * 0.8) = 10 → both pass
     const r = searchCapabilities(caps, 'target')
-    assert.equal(r.length, 1)
+    assert.equal(r.length, 2)
     assert.equal(r[0]!.capability.name, 'target_strong')
+    assert.equal(r[1]!.capability.name, 'target_weak')
   })
 })
