@@ -36,7 +36,7 @@ export function createRegistrySearchTool(getRegistry: () => ToolRegistry): ToolD
         c => c.deferPolicy === 'deferred' && !registry.isActivated(c.id),
       )
 
-      const results = searchCapabilities(searchable, input.query, { topK: 10 })
+      const results = searchCapabilities(searchable, input.query, { topK: 5 })
 
       if (results.length === 0) {
         return {

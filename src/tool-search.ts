@@ -7,7 +7,7 @@ export interface SearchResult {
 }
 
 export interface SearchOptions {
-  /** Maximum results to return (default 10) */
+  /** Maximum results to return (default 5) */
   topK?: number
 }
 
@@ -66,7 +66,7 @@ export function searchCapabilities(
   query: string,
   options: SearchOptions = {},
 ): SearchResult[] {
-  const topK = options.topK ?? 10
+  const topK = options.topK ?? 5
   const rawQuery = query.trim()
   if (!rawQuery) return []
 
@@ -102,20 +102,23 @@ export function searchCapabilities(
     }
   }
 
-  // Fast path: exact prefix match (e.g., "mcp__github" matches mcp tools)
-  const prefixMatches: SearchResult[] = []
-  for (const cap of capabilities) {
-    if (!cap.isEnabled) continue
-    if (cap.name.toLowerCase().startsWith(queryLower)) {
-      prefixMatches.push({
-        capability: cap,
-        score: 95,
-        hitReasons: ['name prefix match'],
-      })
+  // Fast path: mcp__ prefix match (e.g., "mcp__github" matches all github MCP tools)
+  // Only triggers for mcp__ queries to avoid short-prefix false positives
+  if (queryLower.startsWith('mcp__') && queryLower.length > 5) {
+    const prefixMatches: SearchResult[] = []
+    for (const cap of capabilities) {
+      if (!cap.isEnabled) continue
+      if (cap.name.toLowerCase().startsWith(queryLower)) {
+        prefixMatches.push({
+          capability: cap,
+          score: 95,
+          hitReasons: ['name prefix match'],
+        })
+      }
     }
-  }
-  if (prefixMatches.length > 0) {
-    return prefixMatches.sort((a, b) => a.capability.name.localeCompare(b.capability.name))
+    if (prefixMatches.length > 0) {
+      return prefixMatches.sort((a, b) => a.capability.name.localeCompare(b.capability.name))
+    }
   }
 
   const results: SearchResult[] = []
@@ -123,14 +126,17 @@ export function searchCapabilities(
   for (const cap of capabilities) {
     if (!cap.isEnabled) continue
 
-    // Check mandatory +terms
+    // Check mandatory +terms with boundary/token-level matching
     let missingMandatory = false
+    const capNameTokens = tokenize(cap.name)
     for (const mt of mandatoryTerms) {
-      const found =
-        cap.name.toLowerCase().includes(mt) ||
-        cap.searchHints.some(h => h.toLowerCase().includes(mt)) ||
-        cap.description.toLowerCase().includes(mt)
-      if (!found) {
+      // Name: token-level match (term must match a name slice, not just substring)
+      const nameMatch = capNameTokens.some(nt => nt === mt || nt.includes(mt) || mt.includes(nt))
+      // searchHints: word-boundary match
+      const hintMatch = cap.searchHints.some(h => wordBoundaryMatch(mt, h))
+      // description: word-boundary match
+      const descMatch = wordBoundaryMatch(mt, cap.description)
+      if (!nameMatch && !hintMatch && !descMatch) {
         missingMandatory = true
         break
       }

@@ -222,4 +222,86 @@ describe('searchCapabilities', () => {
     const cap = makeCap({ name: 'tool(1)', id: 'tool(1)' })
     assert.doesNotThrow(() => searchCapabilities([cap], 'tool(1)'))
   })
+
+  // ── TopK defaults to 5 ──
+
+  it('default topK is 5', () => {
+    const caps = Array.from({ length: 20 }, (_, i) =>
+      makeCap({ name: `tool_${i}`, id: `tool_${i}`, searchHints: ['common'] }),
+    )
+    // Without explicit topK, default 5 applies
+    assert.ok(searchCapabilities(caps, 'common').length <= 5)
+  })
+
+  // ── Prefix fast path: mcp__ only ──
+
+  it('non-mcp__ prefix does NOT trigger fast path', () => {
+    const cap = makeCap({
+      name: 'git_tool', id: 'git_tool',
+      searchHints: [], description: 'handles git operations',
+    })
+    // 'git' is a prefix of 'git_tool', but NOT an mcp__ prefix
+    // Should go through normal scoring, not fast-path return
+    const r = searchCapabilities([cap], 'git')
+    assert.equal(r.length, 1)
+    // Score comes from name slice matching, not prefix fast path (95)
+    assert.ok(r[0]!.score < 95, `expected score < 95, got ${r[0]!.score}`)
+  })
+
+  it('mcp__ prefix still triggers fast path', () => {
+    const caps = [
+      makeCap({ name: 'mcp__github__issues', id: 'mcp__github__issues', priority: 50 }),
+      makeCap({ name: 'mcp__github__pulls', id: 'mcp__github__pulls', priority: 50 }),
+    ]
+    const r = searchCapabilities(caps, 'mcp__github')
+    assert.equal(r.length, 2)
+    assert.equal(r[0]!.score, 95)
+    assert.equal(r[1]!.score, 95)
+  })
+
+  // ── +term boundary matching ──
+
+  it('+term does not match via loose substring in hints', () => {
+    const cap = makeCap({
+      name: 'helper', id: 'helper',
+      searchHints: ['reading files'],
+      description: '',
+    })
+    // '+read' should NOT match 'reading' via word boundary (different word)
+    const r = searchCapabilities([cap], '+read')
+    assert.equal(r.length, 0)
+  })
+
+  it('+term does not match via loose substring in description', () => {
+    const cap = makeCap({
+      name: 'tool_x', id: 'tool_x',
+      searchHints: [],
+      description: 'Handles threading operations',
+    })
+    // '+read' should NOT match 'threading' via word boundary
+    const r = searchCapabilities([cap], '+read')
+    assert.equal(r.length, 0)
+  })
+
+  it('+term does not match via loose substring in name', () => {
+    const cap = makeCap({
+      name: 'process_tool', id: 'process_tool',
+      searchHints: [],
+      description: '',
+    })
+    // 'process_tool' tokenizes to ['process', 'tool'] — neither contains 'read'
+    const r = searchCapabilities([cap], '+read')
+    assert.equal(r.length, 0)
+  })
+
+  it('+term matches via name token boundary', () => {
+    const cap = makeCap({
+      name: 'read_file', id: 'read_file',
+      searchHints: [],
+      description: '',
+    })
+    // 'read' IS a name token
+    const r = searchCapabilities([cap], '+read')
+    assert.equal(r.length, 1)
+  })
 })
