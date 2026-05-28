@@ -409,10 +409,10 @@ export class AnthropicModelAdapter implements ModelAdapter {
     })
 
     // Build ordered tool list: [resident] → [shadow] → [activated]
-    // Shadow schemas MUST NOT be deduped — cache breakpoint stability depends on
-    // the shadow section being a fixed prefix that never changes position.
-    // Activated full schemas append at the end without cache_control.
+    // Activated tools override their shadow entries (the API requires unique names).
+    // Cache breakpoint stays on the last shadow tool.
 
+    const activatedNames = new Set(compiled.activatedTools.map(t => t.name))
     const toolDefs: Record<string, unknown>[] = []
 
     for (const rt of compiled.residentTools) {
@@ -423,7 +423,10 @@ export class AnthropicModelAdapter implements ModelAdapter {
       })))
     }
 
+    let shadowCount = 0
     for (const st of compiled.shadowTools) {
+      if (activatedNames.has(st.name)) continue // full schema in activatedTools takes precedence
+      shadowCount++
       toolDefs.push(JSON.parse(stableJson({
         name: st.name,
         description: st.description,
@@ -441,10 +444,8 @@ export class AnthropicModelAdapter implements ModelAdapter {
 
     // BP1: Cache breakpoint on last shadow schema.
     // If no shadow schemas, put on last resident tool.
-    // Activated tools do NOT carry cache_control (they change dynamically).
-    if (compiled.shadowTools.length > 0) {
-      const shadowStart = compiled.residentTools.length
-      const lastShadowIdx = shadowStart + compiled.shadowTools.length - 1
+    if (shadowCount > 0) {
+      const lastShadowIdx = compiled.residentTools.length + shadowCount - 1
       if (toolDefs[lastShadowIdx]) {
         (toolDefs[lastShadowIdx] as Record<string, unknown>).cache_control = { type: 'ephemeral' }
       }

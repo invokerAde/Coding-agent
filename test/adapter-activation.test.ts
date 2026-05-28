@@ -73,7 +73,7 @@ describe('Adapter activation closure', () => {
     assert.equal(entries.length, 1, 'should have exactly one entry (shadow only)')
   })
 
-  it('sends both shadow and full schema after activation', async () => {
+  it('sends full schema without shadow after activation (no duplicate names)', async () => {
     const requests: Array<{ tools: Array<{ name: string; description: string; input_schema: Record<string, unknown>; cache_control?: unknown }> }> = []
 
     globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
@@ -100,15 +100,20 @@ describe('Adapter activation closure', () => {
     assert.equal(requests.length, 1)
     const tools = requests[0]!.tools
 
+    // After activation, the full schema replaces the shadow (no duplicates)
     const shadow = tools.find(t => t.name === 'mcp__test__echo' && t.description.includes('[DEFERRED CAPABILITY]'))
-    assert.ok(shadow, 'shadow schema should still exist after activation (cache stability)')
+    assert.equal(shadow, undefined, 'shadow should be removed after activation to avoid duplicate names')
 
-    const full = tools.find(t => t.name === 'mcp__test__echo' && !t.description.includes('[DEFERRED CAPABILITY]'))
+    const full = tools.find(t => t.name === 'mcp__test__echo')
     assert.ok(full, 'full schema should exist after activation')
     assert.ok(full!.description.includes('Full description'))
     assert.ok(
       (full!.input_schema as Record<string, unknown>).properties &&
       Object.keys((full!.input_schema as Record<string, unknown>).properties as object).length > 0,
     )
+
+    // All tool names should be unique
+    const names = tools.map(t => t.name)
+    assert.equal(new Set(names).size, names.length, 'no duplicate tool names')
   })
 })
