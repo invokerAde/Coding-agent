@@ -19,8 +19,14 @@ import {
   readAgentLog,
   writeAgentRecord,
   hasUnclosedToolCall,
+  markAgentNotificationConsumed,
+  scanAgentLogs,
+  appendDagEntry,
+  readDagEntries,
+  lastUnclosedDagEntry,
 } from '../src/subagents/store.js'
 import { createSubagentRuntime } from '../src/subagents/runtime.js'
+import { BackgroundRegistry } from '../src/subagents/background-registry.js'
 import type { ModelAdapter } from '../src/types.js'
 
 const TEST_DIR = path.join(MINI_CODE_DIR, '_subagent_test_')
@@ -491,5 +497,239 @@ describe('Subagent Sync Execution', () => {
     assert.ok(parsed)
     assert.equal(parsed!.taskId, notification.taskId)
     assert.equal(parsed!.status, 'completed')
+  })
+})
+
+// ── 7. XML Escaping ──
+
+describe('XML Escaping', () => {
+  it('round-trips special characters in all fields', () => {
+    const original = {
+      taskId: 'agent-<>&"\'',
+      status: 'completed' as const,
+      summary: 'Summary with <tags> & "quotes"',
+      result: 'Result with <xml> & \'apostrophe\'',
+    }
+    const xml = formatTaskNotification(original)
+    const parsed = parseTaskNotification(xml)
+    assert.ok(parsed !== null)
+    assert.equal(parsed!.taskId, original.taskId)
+    assert.equal(parsed!.status, original.status)
+    assert.equal(parsed!.summary, original.summary)
+    assert.equal(parsed!.result, original.result)
+  })
+
+  it('round-trips ampersands in result', () => {
+    const original = {
+      taskId: 'agent-test1',
+      status: 'completed' as const,
+      summary: 'A & B && C',
+      result: 'Use a && b || c',
+    }
+    const xml = formatTaskNotification(original)
+    const parsed = parseTaskNotification(xml)
+    assert.ok(parsed !== null)
+    assert.equal(parsed!.summary, 'A & B && C')
+    assert.equal(parsed!.result, 'Use a && b || c')
+  })
+
+  it('handles angle brackets in content', () => {
+    const original = {
+      taskId: 'agent-test2',
+      status: 'failed' as const,
+      summary: 'Failed: <error> occurred',
+      result: 'The value x < y caused the issue',
+    }
+    const xml = formatTaskNotification(original)
+    const parsed = parseTaskNotification(xml)
+    assert.ok(parsed !== null)
+    assert.equal(parsed!.summary, 'Failed: <error> occurred')
+    assert.equal(parsed!.result, 'The value x < y caused the issue')
+  })
+})
+
+// ── 8. Background Registry ──
+
+describe('Background Registry', () => {
+  it('registers and retrieves a task', () => {
+    const registry = new BackgroundRegistry()
+    registry.register({
+      agentId: 'agent-test',
+      sessionId: 'session-1',
+      description: 'test task',
+      subagentType: 'fork',
+      permissionMode: 'readOnly',
+      status: 'running',
+      startedAt: Date.now(),
+    })
+
+    const task = registry.get('agent-test')
+    assert.ok(task !== undefined)
+    assert.equal(task!.agentId, 'agent-test')
+    assert.equal(task!.status, 'running')
+  })
+
+  it('updates task status', () => {
+    const registry = new BackgroundRegistry()
+    registry.register({
+      agentId: 'agent-test2',
+      sessionId: 'session-1',
+      description: 'test task 2',
+      subagentType: 'implementation',
+      permissionMode: 'acceptEdits',
+      status: 'running',
+      startedAt: Date.now(),
+    })
+
+    registry.update('agent-test2', 'completed', {
+      taskId: 'agent-test2',
+      status: 'completed',
+      summary: 'done',
+      result: 'all good',
+    })
+
+    const task = registry.get('agent-test2')
+    assert.equal(task!.status, 'completed')
+    assert.ok(task!.completedAt !== undefined)
+    assert.equal(task!.notification!.summary, 'done')
+  })
+
+  it('summaryBySession returns correct counts', () => {
+    const registry = new BackgroundRegistry()
+
+    registry.register({
+      agentId: 'agent-a', sessionId: 's1', description: 'a',
+      subagentType: 'fork', permissionMode: 'readOnly', status: 'running', startedAt: 1,
+    })
+    registry.register({
+      agentId: 'agent-b', sessionId: 's1', description: 'b',
+      subagentType: 'fork', permissionMode: 'readOnly', status: 'completed', startedAt: 2,
+    })
+    registry.register({
+      agentId: 'agent-c', sessionId: 's1', description: 'c',
+      subagentType: 'fork', permissionMode: 'readOnly', status: 'failed', startedAt: 3,
+    })
+    registry.register({
+      agentId: 'agent-d', sessionId: 's2', description: 'd',
+      subagentType: 'fork', permissionMode: 'readOnly', status: 'running', startedAt: 4,
+    })
+
+    const summary = registry.summaryBySession('s1')
+    assert.equal(summary.running, 1)
+    assert.equal(summary.completed, 1)
+    assert.equal(summary.failed, 1)
+    assert.equal(summary.interrupted, 0)
+    assert.equal(summary.recent.length, 3)
+  })
+})
+
+// ── 9. Notification Consumed Markers ──
+
+describe('Notification Consumed Markers', () => {
+  it('markAgentNotificationConsumed writes consumed entry', async () => {
+    const agentId = 'agent-consumed1'
+    await writeAgentRecord(TEST_DIR, TEST_SESSION, {
+      agentId,
+      sessionId: TEST_SESSION,
+      subagentType: 'fork',
+      status: 'completed',
+      permissionMode: 'readOnly',
+      runInBackground: false,
+      createdAt: Date.now(),
+    })
+
+    await markAgentNotificationConsumed(TEST_DIR, TEST_SESSION, agentId)
+
+    const scans = await scanAgentLogs(TEST_DIR, TEST_SESSION)
+    const scan = scans.find(s => s.agentId === agentId)
+    assert.ok(scan !== undefined)
+    assert.equal(scan!.consumed, true)
+  })
+
+  it('unmarked notification has consumed=false', async () => {
+    const agentId = 'agent-consumed2'
+    await writeAgentRecord(TEST_DIR, TEST_SESSION, {
+      agentId,
+      sessionId: TEST_SESSION,
+      subagentType: 'fork',
+      status: 'completed',
+      permissionMode: 'readOnly',
+      runInBackground: false,
+      createdAt: Date.now(),
+    })
+
+    const scans = await scanAgentLogs(TEST_DIR, TEST_SESSION)
+    const scan = scans.find(s => s.agentId === agentId)
+    assert.ok(scan !== undefined)
+    assert.equal(scan!.consumed, false)
+  })
+})
+
+// ── 10. DAG Side-Chain Entries ──
+
+describe('DAG Side-Chain Entries', () => {
+  it('appends and reads DAG entries', async () => {
+    const agentId = 'agent-dag1'
+    const entry = {
+      uuid: 'uuid-1',
+      parentUuid: null,
+      turnId: 'turn-1',
+      role: 'tool_call' as const,
+      toolUseId: 'call-1',
+      toolName: 'read_file',
+      input: { path: '/test' },
+      timestamp: new Date().toISOString(),
+    }
+
+    await appendDagEntry(TEST_DIR, TEST_SESSION, agentId, entry)
+
+    const { entries, lastEntry } = await readDagEntries(TEST_DIR, TEST_SESSION, agentId)
+    assert.equal(entries.length, 1)
+    assert.ok(lastEntry !== null)
+    assert.equal(lastEntry!.uuid, 'uuid-1')
+    assert.equal(lastEntry!.toolUseId, 'call-1')
+  })
+
+  it('lastUnclosedDagEntry returns tool_call if last entry is unclosed', async () => {
+    const agentId = 'agent-dag2'
+    await appendDagEntry(TEST_DIR, TEST_SESSION, agentId, {
+      uuid: 'uuid-1',
+      parentUuid: null,
+      turnId: 'turn-1',
+      role: 'tool_call',
+      toolUseId: 'call-1',
+      toolName: 'write_file',
+      timestamp: new Date().toISOString(),
+    })
+
+    const unclosed = await lastUnclosedDagEntry(TEST_DIR, TEST_SESSION, agentId)
+    assert.ok(unclosed !== null)
+    assert.equal(unclosed!.toolUseId, 'call-1')
+  })
+
+  it('lastUnclosedDagEntry returns null if last entry is tool_result', async () => {
+    const agentId = 'agent-dag3'
+    await appendDagEntry(TEST_DIR, TEST_SESSION, agentId, {
+      uuid: 'uuid-1',
+      parentUuid: null,
+      turnId: 'turn-1',
+      role: 'tool_call',
+      toolUseId: 'call-1',
+      toolName: 'read_file',
+      timestamp: new Date().toISOString(),
+    })
+    await appendDagEntry(TEST_DIR, TEST_SESSION, agentId, {
+      uuid: 'uuid-2',
+      parentUuid: 'uuid-1',
+      turnId: 'turn-1',
+      role: 'tool_result',
+      toolUseId: 'call-1',
+      toolName: 'read_file',
+      content: 'file contents',
+      timestamp: new Date().toISOString(),
+    })
+
+    const unclosed = await lastUnclosedDagEntry(TEST_DIR, TEST_SESSION, agentId)
+    assert.equal(unclosed, null)
   })
 })
