@@ -32,8 +32,9 @@ import {
   cleanupExpiredSessions,
   listAllProjects,
   generateTurnId,
+  recoverSubagentsForSession,
 } from './session.js'
-import type { SessionMeta, ProjectMeta } from './session.js'
+import type { SessionMeta, ProjectMeta, RecoveredSubagentNotification } from './session.js'
 import { spawn } from 'node:child_process'
 import { parseInputChunk, type ParsedInputEvent } from './tui/input-parser.js'
 import {
@@ -86,6 +87,7 @@ type TtyAppArgs = {
   resumeTarget?: string | 'picker'
   circuitBreaker: CircuitBreakerStore
   dagState: DagSessionState
+  pendingSubagentNotifications: RecoveredSubagentNotification[]
 }
 
 type PendingApproval = {
@@ -794,6 +796,27 @@ async function resumeSession(
   })
   args.alreadySavedCount = loaded.messages.length
   state.transcriptScrollOffset = 0
+
+  // Recover subagent notifications from side-chain logs
+  const recovered = await recoverSubagentsForSession(args.cwd, sessionId)
+  if (recovered.length > 0) {
+    for (const notif of recovered) {
+      const notificationText = [
+        '<task-notification>',
+        `  <task-id>${notif.agentId}</task-id>`,
+        `  <status>${notif.status}</status>`,
+        `  <summary>${notif.summary}</summary>`,
+        `  <result>${notif.result}</result>`,
+        '</task-notification>',
+      ].join('\n')
+
+      args.sessionMessages.push({
+        role: 'user',
+        content: `[Subagent task ${notif.status}]\n\n${notificationText}`,
+        isMeta: true,
+      } as ChatMessage)
+    }
+  }
 }
 
 function resolveParentUuid(
@@ -1195,6 +1218,29 @@ async function handleInput(
   args.permissions.beginTurn()
   try {
     const deps = await refreshCompilerDeps(args)
+
+    // Inject pending subagent notifications from background tasks
+    if (args.pendingSubagentNotifications && args.pendingSubagentNotifications.length > 0) {
+      for (const notif of args.pendingSubagentNotifications) {
+        const notificationText = [
+          '<task-notification>',
+          `  <task-id>${notif.agentId}</task-id>`,
+          `  <status>${notif.status}</status>`,
+          `  <summary>${notif.summary}</summary>`,
+          `  <result>${notif.result}</result>`,
+          '</task-notification>',
+        ].join('\n')
+
+        args.sessionMessages.push({
+          role: 'user',
+          content: `[Subagent task ${notif.status}]\n\n${notificationText}`,
+          isMeta: true,
+        } as ChatMessage)
+      }
+      // Clear after injection
+      args.pendingSubagentNotifications.length = 0
+    }
+
     const nextResult = await runAgentTurn({
       model: args.model,
       tools: args.tools,

@@ -153,6 +153,7 @@ async function main(): Promise<void> {
           compactLogicalParentUuid: null,
           latestMetadata: {},
         },
+        pendingSubagentNotifications: [],
       })
       return
     }
