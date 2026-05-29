@@ -53,18 +53,25 @@ export function formatTaskNotification(notification: TaskNotification): string {
   ].join('\n')
 }
 
+const VALID_STATUSES: Set<string> = new Set([
+  'running', 'completed', 'failed', 'interrupted',
+])
+
 export function parseTaskNotification(xml: string): TaskNotification | null {
   const taskIdMatch = xml.match(/<task-id>([^<]+)<\/task-id>/)
   const statusMatch = xml.match(/<status>([^<]+)<\/status>/)
   const summaryMatch = xml.match(/<summary>([^<]+)<\/summary>/)
   const resultMatch = xml.match(/<result>([\s\S]*?)<\/result>/)
 
-  if (!taskIdMatch || !statusMatch || !summaryMatch) return null
+  if (!taskIdMatch || !statusMatch || !summaryMatch || !resultMatch) return null
+
+  const status = statusMatch[1].trim()
+  if (!VALID_STATUSES.has(status)) return null
 
   return {
     taskId: taskIdMatch[1].trim(),
-    status: statusMatch[1].trim() as SubagentStatus,
+    status: status as SubagentStatus,
     summary: summaryMatch[1].trim(),
-    result: resultMatch?.[1]?.trim() ?? '',
+    result: resultMatch[1].trim(),
   }
 }
