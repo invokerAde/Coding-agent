@@ -6,7 +6,7 @@ import { createContentReplacementState } from '../utils/tool-result-storage.js'
 import { runAgentTurn } from '../agent-loop.js'
 import { forkSession, loadSession } from '../session.js'
 import type { SubagentType, TaskNotification, SubagentRecord } from './types.js'
-import { generateAgentId, formatTaskNotification } from './types.js'
+import { generateAgentId } from './types.js'
 import { getBoilerplateForType } from './boilerplate.js'
 import { appendAgentMessages, writeAgentStatus, writeAgentRecord } from './store.js'
 
@@ -37,7 +37,7 @@ function extractScope(text: string): string {
   const match = text.match(/^Scope:\s*(.+?)(?:\n|$)/im)
   if (match) return match[1].trim()
   const firstLine = text.split('\n').find(l => l.trim().length > 0)
-  return firstLine?.trim().slice(0, 200) ?? '(no output)'
+  return firstLine?.trim() ?? '(no output)'
 }
 
 export async function createSubagentRuntime(
@@ -57,81 +57,82 @@ export async function createSubagentRuntime(
     createdAt,
   }
 
-  // Persist initial record to side-chain
-  await writeAgentRecord(args.cwd, args.parentSessionId, record)
+  let notification: TaskNotification
 
-  // 1. Build isolated session messages
-  let sessionMessages: ChatMessage[] = []
+  try {
+    // 1. Persist initial record to side-chain
+    await writeAgentRecord(args.cwd, args.parentSessionId, record)
 
-  // Fork mode: create zero-copy fork, load ancestor messages
-  if (args.subagentType === 'fork') {
-    const forkResult = await forkSession(args.cwd, args.parentSessionId)
-    if (forkResult) {
-      const loaded = await loadSession(args.cwd, forkResult.sessionId)
-      if (loaded.ok) {
-        sessionMessages = loaded.messages
-      }
-    }
-  }
+    // 2. Build isolated session messages
+    let sessionMessages: ChatMessage[] = []
 
-  // 2. Append boilerplate + task prompt as a user message
-  const boilerplate = getBoilerplateForType(args.subagentType)
-  sessionMessages = [
-    ...sessionMessages,
-    {
-      role: 'user' as const,
-      content: [
-        '<system-reminder>',
-        boilerplate,
-        '</system-reminder>',
-        '',
-        `Task: ${args.description}`,
-        '',
-        args.prompt,
-      ].join('\n'),
-      isMeta: true,
-    },
-  ]
-
-  // 3. Create filtered tool view for this subagent
-  const agentRole = args.subagentType
-  const subagentTools = new Proxy(args.tools, {
-    get(target, prop, receiver) {
-      if (prop === 'compileVisibleTools') {
-        return (ctx: Record<string, unknown>) => {
-          return target.compileVisibleTools({
-            ...ctx,
-            agentRole,
-            agentPermissionMode: args.permissionMode,
-          } as Parameters<ToolRegistry['compileVisibleTools']>[0])
+    // Fork mode: create zero-copy fork, load ancestor messages
+    if (args.subagentType === 'fork') {
+      const forkResult = await forkSession(args.cwd, args.parentSessionId)
+      if (forkResult) {
+        const loaded = await loadSession(args.cwd, forkResult.sessionId)
+        if (loaded.ok) {
+          sessionMessages = loaded.messages
         }
       }
-      if (prop === 'execute') {
-        return target.execute.bind(target)
-      }
-      const value = Reflect.get(target, prop, receiver)
-      if (typeof value === 'function') {
-        return value.bind(target)
-      }
-      return value
-    },
-  }) as ToolRegistry
+    }
 
-  // 4. Build compiler deps
-  const compilerDeps = {
-    cwd: args.cwd,
-    permissionSummary: args.permissions?.getSummary() ?? [],
-    skills: [],
-    mcpServers: [],
-    ephemeralKnowledge: [],
-  }
+    // 3. Append boilerplate + task prompt as a user message
+    const boilerplate = getBoilerplateForType(args.subagentType)
+    sessionMessages = [
+      ...sessionMessages,
+      {
+        role: 'user' as const,
+        content: [
+          '<system-reminder>',
+          boilerplate,
+          '</system-reminder>',
+          '',
+          `Task: ${args.description}`,
+          '',
+          args.prompt,
+        ].join('\n'),
+        isMeta: true,
+      },
+    ]
 
-  // 6. No-op UI callbacks
-  const noop = () => {}
+    // 4. Create filtered tool view for this subagent
+    const agentRole = args.subagentType
+    const subagentTools = new Proxy(args.tools, {
+      get(target, prop, receiver) {
+        if (prop === 'compileVisibleTools') {
+          return (ctx: Record<string, unknown>) => {
+            return target.compileVisibleTools({
+              ...ctx,
+              agentRole,
+              agentPermissionMode: args.permissionMode,
+            } as Parameters<ToolRegistry['compileVisibleTools']>[0])
+          }
+        }
+        if (prop === 'execute') {
+          return target.execute.bind(target)
+        }
+        const value = Reflect.get(target, prop, receiver)
+        if (typeof value === 'function') {
+          return value.bind(target)
+        }
+        return value
+      },
+    }) as ToolRegistry
 
-  // 7. Execute
-  let notification: TaskNotification
-  try {
+    // 5. Build compiler deps
+    const compilerDeps = {
+      cwd: args.cwd,
+      permissionSummary: args.permissions?.getSummary() ?? [],
+      skills: [],
+      mcpServers: [],
+      ephemeralKnowledge: [],
+    }
+
+    // 6. No-op UI callbacks
+    const noop = () => {}
+
+    // 7. Execute runAgentTurn
     const result = await runAgentTurn({
       model: args.modelAdapter,
       tools: subagentTools,
@@ -152,11 +153,10 @@ export async function createSubagentRuntime(
       onCompiledRuntime: noop,
     })
 
-    // Capture only new messages (those after the initial sessionMessages)
+    // 8. Extract result from final assistant message
     const initialCount = sessionMessages.length
     const newMessages = result.sessionMessages.slice(initialCount)
 
-    // Extract summary from final assistant message
     const finalAssistant = [...result.sessionMessages]
       .reverse()
       .find(m => m.role === 'assistant')
@@ -174,9 +174,13 @@ export async function createSubagentRuntime(
       result: truncatedResult,
     }
 
-    // Persist side-chain messages
+    // Persist side-chain messages (best-effort; failure does not fail the subagent)
     if (newMessages.length > 0) {
-      await appendAgentMessages(args.cwd, args.parentSessionId, agentId, newMessages)
+      try {
+        await appendAgentMessages(args.cwd, args.parentSessionId, agentId, newMessages)
+      } catch {
+        // Ignore persistence errors — execution was successful
+      }
     }
   } catch (err) {
     const errorMessage = err instanceof Error ? err.message : String(err)
@@ -188,8 +192,12 @@ export async function createSubagentRuntime(
     }
   }
 
-  // 8. Write final status
-  await writeAgentStatus(args.cwd, args.parentSessionId, agentId, notification.status, notification)
+  // 9. Write final status (best-effort; failure does not discard the result)
+  try {
+    await writeAgentStatus(args.cwd, args.parentSessionId, agentId, notification.status, notification)
+  } catch {
+    // Ignore persistence errors — result is still returned to caller
+  }
 
   record.status = notification.status
   record.completedAt = Date.now()
