@@ -1,0 +1,79 @@
+import type { SubagentType, SubagentStatus, TaskNotification } from './types.js'
+
+export interface BackgroundSubagentTask {
+  agentId: string
+  sessionId: string
+  description: string
+  subagentType: SubagentType
+  permissionMode: 'readOnly' | 'acceptEdits'
+  status: SubagentStatus
+  startedAt: number
+  completedAt?: number
+  notification?: TaskNotification
+}
+
+export class BackgroundRegistry {
+  private tasks = new Map<string, BackgroundSubagentTask>()
+
+  register(task: BackgroundSubagentTask): void {
+    this.tasks.set(task.agentId, task)
+  }
+
+  update(
+    agentId: string,
+    status: SubagentStatus,
+    notification?: TaskNotification,
+  ): void {
+    const task = this.tasks.get(agentId)
+    if (!task) return
+    task.status = status
+    if (status !== 'running') {
+      task.completedAt = Date.now()
+    }
+    if (notification) {
+      task.notification = notification
+    }
+  }
+
+  get(agentId: string): BackgroundSubagentTask | undefined {
+    return this.tasks.get(agentId)
+  }
+
+  listBySession(sessionId: string): BackgroundSubagentTask[] {
+    const result: BackgroundSubagentTask[] = []
+    for (const task of this.tasks.values()) {
+      if (task.sessionId === sessionId) {
+        result.push(task)
+      }
+    }
+    return result
+  }
+
+  summaryBySession(sessionId: string): {
+    running: number
+    completed: number
+    failed: number
+    interrupted: number
+    recent: Array<{ agentId: string; description: string; status: SubagentStatus }>
+  } {
+    const tasks = this.listBySession(sessionId)
+    const running = tasks.filter(t => t.status === 'running').length
+    const completed = tasks.filter(t => t.status === 'completed').length
+    const failed = tasks.filter(t => t.status === 'failed').length
+    const interrupted = tasks.filter(t => t.status === 'interrupted').length
+
+    const recent = tasks
+      .sort((a, b) => b.startedAt - a.startedAt)
+      .slice(0, 10)
+      .map(t => ({
+        agentId: t.agentId,
+        description: t.description,
+        status: t.status,
+      }))
+
+    return { running, completed, failed, interrupted, recent }
+  }
+}
+
+/** Singleton shared across the process lifetime. */
+export const backgroundRegistry = new BackgroundRegistry()

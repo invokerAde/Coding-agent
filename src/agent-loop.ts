@@ -112,6 +112,7 @@ export async function runAgentTurn(args: {
   onContextStats?: (stats: import('./utils/token-estimator.js').ContextStats) => void
   onCompiledRuntime?: (runtime: import('./types.js').CompiledContextRuntime) => void | Promise<void>
   contentReplacementState?: ContentReplacementState
+  abortSignal?: AbortSignal
 }): Promise<{
     sessionMessages: ChatMessage[]
     runtime: CompiledContextRuntime
@@ -173,6 +174,19 @@ export async function runAgentTurn(args: {
   }
 
   for (let step = 0; maxSteps == null || step < maxSteps; step++) {
+    if (args.abortSignal?.aborted) {
+      const interruptedMsg: ChatMessage = {
+        role: 'assistant',
+        content: 'Turn interrupted due to abort signal.',
+      }
+      return {
+        sessionMessages: [...sessionMessages, interruptedMsg],
+        runtime: compileCurrent(),
+        turnId,
+        turnPlan,
+      }
+    }
+
     let runtime = compileCurrent()
     await args.onCompiledRuntime?.(runtime)
     if (process.env.MINI_CODE_DUMP_PROMPTS && step === 0) {
@@ -250,6 +264,19 @@ export async function runAgentTurn(args: {
 
       // Manual compaction can still work even when circuit breaker is open
       // (triggered via /compact command which calls runAutoCompactPipeline directly)
+    }
+
+    if (args.abortSignal?.aborted) {
+      const interruptedMsg: ChatMessage = {
+        role: 'assistant',
+        content: 'Turn interrupted due to abort signal.',
+      }
+      return {
+        sessionMessages: [...sessionMessages, interruptedMsg],
+        runtime: compileCurrent(),
+        turnId,
+        turnPlan,
+      }
     }
 
     const next = await args.model.next(modelMessages)
@@ -410,6 +437,19 @@ export async function runAgentTurn(args: {
 
     if ((next.calls?.length ?? 0) === 0 && next.content && next.contentKind !== 'progress') {
       return { sessionMessages, runtime: compileCurrent(), turnId, turnPlan }
+    }
+
+    if (args.abortSignal?.aborted) {
+      const interruptedMsg: ChatMessage = {
+        role: 'assistant',
+        content: 'Turn interrupted due to abort signal before tool execution.',
+      }
+      return {
+        sessionMessages: [...sessionMessages, interruptedMsg],
+        runtime: compileCurrent(),
+        turnId,
+        turnPlan,
+      }
     }
 
     const executedToolResults: Array<{
