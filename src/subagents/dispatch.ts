@@ -3,8 +3,9 @@ import type { ModelAdapter } from '../types.js'
 import type { ToolRegistry } from '../tool.js'
 import type { PermissionManager } from '../permissions.js'
 import { createSubagentRuntime } from './runtime.js'
-import { formatTaskNotification } from './types.js'
-import type { SubagentType, TaskNotification } from './types.js'
+import { formatTaskNotification, generateAgentId } from './types.js'
+import type { SubagentType } from './types.js'
+import { backgroundRegistry } from './background-registry.js'
 
 export interface AgentTaskDispatchArgs {
   cwd: string
@@ -29,14 +30,6 @@ interface AgentTaskRawInput {
   permission_mode?: string
 }
 
-function generateTaskId(): string {
-  const chars = 'abcdefghijklmnopqrstuvwxyz0123456789'
-  let id = 'task-'
-  for (let i = 0; i < 6; i++) {
-    id += chars[Math.floor(Math.random() * chars.length)]
-  }
-  return id
-}
 
 export function createAgentTaskDispatch(args: AgentTaskDispatchArgs) {
   return async (
@@ -51,6 +44,8 @@ export function createAgentTaskDispatch(args: AgentTaskDispatchArgs) {
     const runInBackground = input.run_in_background ?? false
 
     if (runInBackground) {
+      const agentId = generateAgentId()
+
       // Fire-and-forget: start execution, notify on completion
       createSubagentRuntime({
         subagentType,
@@ -64,6 +59,7 @@ export function createAgentTaskDispatch(args: AgentTaskDispatchArgs) {
         modelAdapter: args.modelAdapter,
         tools: args.tools,
         permissions: args.permissions,
+        agentId,
       })
         .then((result) => {
           if (result.taskNotification.status === 'running') return
@@ -75,14 +71,14 @@ export function createAgentTaskDispatch(args: AgentTaskDispatchArgs) {
           })
         })
         .catch(() => {
-          // Background failure is logged to side-chain by runtime
+          backgroundRegistry.update(agentId, 'failed')
         })
 
       return {
         ok: true,
         output: [
           'Subagent dispatched in background.',
-          `Task ID: ${generateTaskId()}`,
+          `Task ID: ${agentId}`,
           'Check /status for progress.',
         ].join('\n'),
       }

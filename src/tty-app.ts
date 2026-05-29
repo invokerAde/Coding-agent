@@ -35,6 +35,7 @@ import {
   recoverSubagentsForSession,
 } from './session.js'
 import type { SessionMeta, ProjectMeta, RecoveredSubagentNotification } from './session.js'
+import { markAgentNotificationConsumed } from './subagents/store.js'
 import { spawn } from 'node:child_process'
 import { parseInputChunk, type ParsedInputEvent } from './tui/input-parser.js'
 import {
@@ -815,6 +816,9 @@ async function resumeSession(
         content: `[Subagent task ${notif.status}]\n\n${notificationText}`,
         isMeta: true,
       } as ChatMessage)
+
+      // Mark as consumed so future resumes don't re-inject
+      markAgentNotificationConsumed(args.cwd, sessionId, notif.agentId).catch(() => {})
     }
   }
 }
@@ -1157,6 +1161,31 @@ async function handleInput(
     return false
   }
 
+  if (input === '/status') {
+    const { backgroundRegistry } = await import('./subagents/background-registry.js')
+    const summary = backgroundRegistry.summaryBySession(args.sessionId)
+    const lines = [
+      '## Subagent Status',
+      '',
+      `Running: ${summary.running}`,
+      `Completed: ${summary.completed}`,
+      `Failed: ${summary.failed}`,
+      `Interrupted: ${summary.interrupted}`,
+    ]
+    if (summary.recent.length > 0) {
+      lines.push('')
+      lines.push('Recent tasks:')
+      for (const t of summary.recent) {
+        lines.push(`  ${t.agentId}  ${t.status.padEnd(12)} ${t.description}`)
+      }
+    }
+    pushTranscriptEntry(state, {
+      kind: 'assistant',
+      body: lines.join('\n'),
+    })
+    return false
+  }
+
   const localCommandResult = await tryHandleLocalCommand(input, {
     cwd: args.cwd,
     tools: args.tools,
@@ -1236,6 +1265,9 @@ async function handleInput(
           content: `[Subagent task ${notif.status}]\n\n${notificationText}`,
           isMeta: true,
         } as ChatMessage)
+
+        // Mark as consumed so future resumes don't re-inject
+        markAgentNotificationConsumed(args.cwd, args.sessionId, notif.agentId).catch(() => {})
       }
       // Clear after injection
       args.pendingSubagentNotifications.length = 0

@@ -55,7 +55,11 @@ export function createRegistrySearchTool(getRegistry: () => ToolRegistry): ToolD
       // the top result always qualifies — activate it directly.
       const top = results[0]!
       const cap = top.capability
-      registry.activateCapability(cap.id)
+      const activateResult = registry.activateCapability(cap.id)
+
+      if (!activateResult) {
+        return { ok: false, output: `Failed to activate capability: ${cap.id}` }
+      }
 
       const lines: string[] = [
         `Activated: ${cap.name} (${cap.kind}:${cap.source}) score=${top.score}`,
@@ -66,6 +70,9 @@ export function createRegistrySearchTool(getRegistry: () => ToolRegistry): ToolD
       }
       if (cap.whenToUse) {
         lines.push(`  when to use: ${cap.whenToUse}`)
+      }
+      if (activateResult.evicted.length > 0) {
+        lines.push(`  Evicted from skill LRU: ${activateResult.evicted.join(', ')}`)
       }
 
       return { ok: true, output: lines.join('\n') }

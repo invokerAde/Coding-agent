@@ -28,7 +28,7 @@ import type {
 } from './types.js'
 export type { SessionMeta }
 import type { AutoCompactPipelineResult } from './compact/auto-compact-pipeline.js'
-import { scanAgentLogs, readAgentLog, appendAgentMessages, writeAgentStatus } from './subagents/store.js'
+import { scanAgentLogs, readAgentLog, appendAgentMessages, writeAgentStatus, lastUnclosedDagEntry } from './subagents/store.js'
 
 // ── DAG Session Persistence Utilities ──
 
@@ -1440,6 +1440,9 @@ export async function recoverSubagentsForSession(
   const notifications: RecoveredSubagentNotification[] = []
 
   for (const scan of scans) {
+    // Skip already-consumed notifications
+    if (scan.consumed) continue
+
     if (scan.status === 'completed' || scan.status === 'failed') {
       if (scan.notification) {
         notifications.push({
@@ -1452,22 +1455,22 @@ export async function recoverSubagentsForSession(
       continue
     }
 
-    // running or interrupted — check for unclosed tool calls
-    if (scan.hasUnclosedToolCall) {
-      // Chain healing: append mock error tool_result
-      const log = await readAgentLog(cwd, sessionId, scan.agentId)
-      if (log.lastMessageEntry?.message?.role === 'assistant_tool_call') {
-        const toolCall = log.lastMessageEntry.message
-        const healingMessage = {
-          role: 'tool_result' as const,
-          toolUseId: toolCall.toolUseId,
-          toolName: toolCall.toolName,
-          content: 'Task was interrupted due to system crash. Please retry.',
-          isError: true,
-        }
-        await appendAgentMessages(cwd, sessionId, scan.agentId, [healingMessage])
-      }
+    // running or interrupted — check for DAG-level unclosed tool calls first
+    const unclosedDag = await lastUnclosedDagEntry(cwd, sessionId, scan.agentId)
 
+    if (unclosedDag) {
+      // DAG-level chain healing: append mock error tool_result with proper parentUuid linkage
+      const healingMessage = {
+        role: 'tool_result' as const,
+        toolUseId: unclosedDag.toolUseId,
+        toolName: unclosedDag.toolName,
+        content: 'Task was interrupted due to system crash. Please retry.',
+        isError: true,
+      }
+      await appendAgentMessages(cwd, sessionId, scan.agentId, [healingMessage])
+    }
+
+    if (scan.hasUnclosedToolCall || unclosedDag) {
       await writeAgentStatus(cwd, sessionId, scan.agentId, 'interrupted', {
         taskId: scan.agentId,
         status: 'interrupted',

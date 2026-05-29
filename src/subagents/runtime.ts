@@ -9,6 +9,7 @@ import type { SubagentType, TaskNotification, SubagentRecord } from './types.js'
 import { generateAgentId } from './types.js'
 import { getBoilerplateForType } from './boilerplate.js'
 import { appendAgentMessages, writeAgentStatus, writeAgentRecord } from './store.js'
+import { backgroundRegistry } from './background-registry.js'
 
 const MAX_SUBAGENT_STEPS = 30
 const TRUNCATE_RESULT_AT = 4000
@@ -25,6 +26,10 @@ export interface CreateSubagentRuntimeArgs {
   modelAdapter: ModelAdapter
   tools: ToolRegistry
   permissions?: PermissionManager
+  /** Pre-generated agentId. Auto-generated if not provided. */
+  agentId?: string
+  /** Linked to parent's abort — aborts subagent when parent is aborted. */
+  parentAbortSignal?: AbortSignal
 }
 
 export interface SubagentRunResult {
@@ -43,8 +48,18 @@ function extractScope(text: string): string {
 export async function createSubagentRuntime(
   args: CreateSubagentRuntimeArgs,
 ): Promise<SubagentRunResult> {
-  const agentId = generateAgentId()
+  const agentId = args.agentId ?? generateAgentId()
   const createdAt = Date.now()
+
+  // Create internal AbortController, linked to parent signal
+  const controller = new AbortController()
+  if (args.parentAbortSignal) {
+    if (args.parentAbortSignal.aborted) {
+      controller.abort()
+    } else {
+      args.parentAbortSignal.addEventListener('abort', () => controller.abort(), { once: true })
+    }
+  }
 
   const record: SubagentRecord = {
     agentId,
@@ -56,6 +71,17 @@ export async function createSubagentRuntime(
     runInBackground: args.runInBackground,
     createdAt,
   }
+
+  // Register in background registry
+  backgroundRegistry.register({
+    agentId,
+    sessionId: args.parentSessionId,
+    description: args.description,
+    subagentType: args.subagentType,
+    permissionMode: args.permissionMode,
+    status: 'running',
+    startedAt: createdAt,
+  })
 
   let notification: TaskNotification
 
@@ -132,7 +158,7 @@ export async function createSubagentRuntime(
     // 6. No-op UI callbacks
     const noop = () => {}
 
-    // 7. Execute runAgentTurn
+    // 7. Execute runAgentTurn with abort signal
     const result = await runAgentTurn({
       model: args.modelAdapter,
       tools: subagentTools,
@@ -145,6 +171,7 @@ export async function createSubagentRuntime(
       modelName: args.model,
       circuitBreaker: new CircuitBreakerStore(),
       contentReplacementState: createContentReplacementState(),
+      abortSignal: controller.signal,
       onToolStart: noop,
       onToolResult: noop,
       onAssistantMessage: noop,
@@ -167,11 +194,21 @@ export async function createSubagentRuntime(
       ? fullOutput.slice(0, TRUNCATE_RESULT_AT) + '\n\n[... result truncated ...]'
       : fullOutput
 
-    notification = {
-      taskId: agentId,
-      status: 'completed',
-      summary: summary.length > 200 ? summary.slice(0, 197) + '...' : summary,
-      result: truncatedResult,
+    // Check if interrupted by abort signal
+    if (controller.signal.aborted) {
+      notification = {
+        taskId: agentId,
+        status: 'interrupted',
+        summary: 'Subagent was interrupted via abort signal.',
+        result: fullOutput.length > TRUNCATE_RESULT_AT ? truncatedResult : fullOutput,
+      }
+    } else {
+      notification = {
+        taskId: agentId,
+        status: 'completed',
+        summary: summary.length > 200 ? summary.slice(0, 197) + '...' : summary,
+        result: truncatedResult,
+      }
     }
 
     // Persist side-chain messages (best-effort; failure does not fail the subagent)
@@ -183,16 +220,28 @@ export async function createSubagentRuntime(
       }
     }
   } catch (err) {
-    const errorMessage = err instanceof Error ? err.message : String(err)
-    notification = {
-      taskId: agentId,
-      status: 'failed',
-      summary: `Subagent failed: ${errorMessage.slice(0, 160)}`,
-      result: errorMessage.slice(0, TRUNCATE_RESULT_AT),
+    if (controller.signal.aborted) {
+      notification = {
+        taskId: agentId,
+        status: 'interrupted',
+        summary: 'Subagent was interrupted via abort signal.',
+        result: err instanceof Error ? err.message : String(err),
+      }
+    } else {
+      const errorMessage = err instanceof Error ? err.message : String(err)
+      notification = {
+        taskId: agentId,
+        status: 'failed',
+        summary: `Subagent failed: ${errorMessage.slice(0, 160)}`,
+        result: errorMessage.slice(0, TRUNCATE_RESULT_AT),
+      }
     }
   }
 
-  // 9. Write final status (best-effort; failure does not discard the result)
+  // 9. Update background registry
+  backgroundRegistry.update(agentId, notification.status, notification)
+
+  // 10. Write final status (best-effort; failure does not discard the result)
   try {
     await writeAgentStatus(args.cwd, args.parentSessionId, agentId, notification.status, notification)
   } catch {
