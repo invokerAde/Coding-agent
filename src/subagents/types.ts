@@ -42,13 +42,31 @@ export function generateAgentId(): string {
   return id
 }
 
+function escapeXml(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;')
+}
+
+function unescapeXml(s: string): string {
+  return s
+    .replace(/&apos;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&gt;/g, '>')
+    .replace(/&lt;/g, '<')
+    .replace(/&amp;/g, '&')
+}
+
 export function formatTaskNotification(notification: TaskNotification): string {
   return [
     '<task-notification>',
-    `  <task-id>${notification.taskId}</task-id>`,
-    `  <status>${notification.status}</status>`,
-    `  <summary>${notification.summary}</summary>`,
-    `  <result>${notification.result}</result>`,
+    `  <task-id>${escapeXml(notification.taskId)}</task-id>`,
+    `  <status>${escapeXml(notification.status)}</status>`,
+    `  <summary>${escapeXml(notification.summary)}</summary>`,
+    `  <result>${escapeXml(notification.result)}</result>`,
     '</task-notification>',
   ].join('\n')
 }
@@ -69,9 +87,9 @@ export function parseTaskNotification(xml: string): TaskNotification | null {
   if (!VALID_STATUSES.has(status)) return null
 
   return {
-    taskId: taskIdMatch[1].trim(),
-    status: status as SubagentStatus,
-    summary: summaryMatch[1].trim(),
-    result: resultMatch[1].trim(),
+    taskId: unescapeXml(taskIdMatch[1].trim()),
+    status: unescapeXml(status) as SubagentStatus,
+    summary: unescapeXml(summaryMatch[1].trim()),
+    result: unescapeXml(resultMatch[1].trim()),
   }
 }
