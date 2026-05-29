@@ -5,7 +5,7 @@ import type { PermissionManager } from '../permissions.js'
 import { CircuitBreakerStore } from '../compact/auto-compact-pipeline.js'
 import { createContentReplacementState } from '../utils/tool-result-storage.js'
 import { runAgentTurn } from '../agent-loop.js'
-import { forkSession, loadSession } from '../session.js'
+import { loadSession } from '../session.js'
 import type { SubagentType, TaskNotification, SubagentRecord } from './types.js'
 import { generateAgentId } from './types.js'
 import { getBoilerplateForType } from './boilerplate.js'
@@ -97,14 +97,11 @@ export async function createSubagentRuntime(
     // 2. Build isolated session messages
     let sessionMessages: ChatMessage[] = []
 
-    // Fork mode: create zero-copy fork, load ancestor messages
+    // Fork mode: load parent session snapshot (read-only, no new session file)
     if (args.subagentType === 'fork') {
-      const forkResult = await forkSession(args.cwd, args.parentSessionId)
-      if (forkResult) {
-        const loaded = await loadSession(args.cwd, forkResult.sessionId)
-        if (loaded.ok) {
-          sessionMessages = loaded.messages
-        }
+      const loaded = await loadSession(args.cwd, args.parentSessionId)
+      if (loaded.ok) {
+        sessionMessages = loaded.messages
       }
     }
 
