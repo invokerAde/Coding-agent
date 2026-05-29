@@ -23,7 +23,7 @@ interface AgentLogEntry {
   timestamp: string
   type: 'message' | 'meta'
   message?: ChatMessage
-  metaType?: 'status' | 'notification'
+  metaType?: 'record' | 'status'
   payload?: Record<string, unknown>
 }
 
@@ -38,6 +38,20 @@ export async function appendAgentLogEntry(
   await ensureDir(path.dirname(filePath))
   const line = JSON.stringify(entry) + '\n'
   await appendFile(filePath, line, 'utf8')
+}
+
+/** Write the agent record as a record meta entry. */
+export async function writeAgentRecord(
+  cwd: string,
+  sessionId: string,
+  record: SubagentRecord,
+): Promise<void> {
+  await appendAgentLogEntry(cwd, sessionId, record.agentId, {
+    timestamp: new Date().toISOString(),
+    type: 'meta',
+    metaType: 'record',
+    payload: record as unknown as Record<string, unknown>,
+  })
 }
 
 /** Write the agent record as a status meta entry. */
@@ -98,7 +112,7 @@ export async function readAgentLog(
   const messages: ChatMessage[] = []
   let lastNotification: TaskNotification | null = null
   let lastMessageEntry: AgentLogEntry | null = null
-  let recordStatus: SubagentStatus = 'running'
+  let record: SubagentRecord | null = null
 
   for (const line of lines) {
     let entry: AgentLogEntry
@@ -112,24 +126,22 @@ export async function readAgentLog(
       messages.push(entry.message)
       lastMessageEntry = entry
     } else if (entry.type === 'meta') {
+      if (entry.metaType === 'record' && entry.payload) {
+        record = entry.payload as unknown as SubagentRecord
+      }
       if (entry.metaType === 'status' && entry.payload) {
-        recordStatus = (entry.payload.status as SubagentStatus) ?? recordStatus
+        if (record) {
+          record.status = (entry.payload.status as SubagentStatus) ?? record.status
+          record.completedAt = new Date(entry.timestamp).getTime()
+        }
         if (entry.payload.notification) {
           lastNotification = entry.payload.notification as TaskNotification
+          if (record && lastNotification) {
+            record.taskNotification = lastNotification
+          }
         }
       }
     }
-  }
-
-  const record: SubagentRecord = {
-    agentId,
-    sessionId,
-    subagentType: 'fork',
-    status: recordStatus,
-    permissionMode: 'readOnly',
-    runInBackground: false,
-    createdAt: 0,
-    taskNotification: lastNotification ?? undefined,
   }
 
   return { record, messages, lastNotification, lastMessageEntry }
