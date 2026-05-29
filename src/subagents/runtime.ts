@@ -25,7 +25,6 @@ export interface CreateSubagentRuntimeArgs {
   modelAdapter: ModelAdapter
   tools: ToolRegistry
   permissions?: PermissionManager
-  abortSignal?: AbortSignal
 }
 
 export interface SubagentRunResult {
@@ -125,12 +124,6 @@ export async function createSubagentRuntime(
     skills: [],
     mcpServers: [],
     ephemeralKnowledge: [],
-  }
-
-  // 5. Track messages for side-chain persistence
-  const subagentMessageBuffer: ChatMessage[] = []
-  const captureMessages = () => {
-    // Messages will be captured after runAgentTurn returns
   }
 
   // 6. No-op UI callbacks
