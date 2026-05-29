@@ -15,6 +15,7 @@ import { runCommandTool } from './run-command.js'
 import { webFetchTool } from './web-fetch.js'
 import { webSearchTool } from './web-search.js'
 import { writeFileTool } from './write-file.js'
+import { createAgentTaskTool } from './agent-tool.js'
 import { createRegistrySearchTool } from './registry-search.js'
 import { generateAutoHints } from '../utils/search-hints.js'
 
@@ -50,6 +51,14 @@ const PRIORITY_MCP = 50
 export async function createDefaultToolRegistry(args: {
   cwd: string
   runtime: RuntimeConfig | null
+  agentTaskDispatch?: (input: {
+    description: string
+    prompt: string
+    subagent_type?: 'implementation' | 'verification' | 'fork'
+    model?: string
+    run_in_background?: boolean
+    permission_mode?: 'readOnly' | 'acceptEdits'
+  }, context: ToolContext) => Promise<ToolResult>
 }): Promise<ToolRegistry> {
   const skills = await discoverLoadedSkills(args.cwd)
   const mcpServers = args.runtime?.mcpServers ?? {}
@@ -134,6 +143,31 @@ export async function createDefaultToolRegistry(args: {
   // Register skills as deferred capabilities
   const skillCapabilities = skills.map(s => skillToCapability({ ...s, content: s.content }))
   registry.registerDeferredCapabilities(skillCapabilities)
+
+  // Register agent_task as orchestrator-only resident tool
+  if (args.agentTaskDispatch) {
+    const agentTaskTool = createAgentTaskTool({
+      cwd: args.cwd,
+      dispatch: args.agentTaskDispatch,
+    })
+    registry.addTools([agentTaskTool])
+    registry.registerResidentCapabilities([{
+      id: 'agent_task',
+      name: 'agent_task',
+      source: 'builtin' as const,
+      kind: 'native' as const,
+      searchHints: ['agent', 'subagent', 'task', 'delegate', 'dispatch', 'parallel'],
+      deferPolicy: 'resident' as const,
+      isEnabled: true,
+      priority: PRIORITY_NATIVE,
+      inputSchema: agentTaskTool.inputSchema,
+      description: agentTaskTool.description,
+      schema: agentTaskTool.schema,
+      run: agentTaskTool.run as (input: unknown, context: ToolContext) => Promise<ToolResult>,
+      mutates: true,
+      roles: ['orchestrator'],
+    }])
+  }
 
   return registry
 }
