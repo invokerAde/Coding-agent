@@ -74,6 +74,21 @@ export async function createDefaultToolRegistry(args: {
     mcpServers: buildConnectingMcpSummaries(mcpServers),
   })
 
+  // Tool annotations: mutates (filesystem side-effects) and roles (which agents can use)
+  const nativeToolAnnotations: Record<string, { mutates: boolean; roles: Array<'orchestrator' | 'implementation' | 'verification' | 'fork'> }> = {
+    ask_user:     { mutates: false, roles: ['orchestrator'] },
+    list_files:   { mutates: false, roles: ['orchestrator', 'implementation', 'verification', 'fork'] },
+    grep_files:   { mutates: false, roles: ['orchestrator', 'implementation', 'verification', 'fork'] },
+    read_file:    { mutates: false, roles: ['orchestrator', 'implementation', 'verification', 'fork'] },
+    write_file:   { mutates: true,  roles: ['orchestrator', 'implementation'] },
+    modify_file:  { mutates: true,  roles: ['orchestrator', 'implementation'] },
+    edit_file:    { mutates: true,  roles: ['orchestrator', 'implementation'] },
+    patch_file:   { mutates: true,  roles: ['orchestrator', 'implementation'] },
+    run_command:  { mutates: true,  roles: ['orchestrator', 'implementation'] },
+    web_fetch:    { mutates: false, roles: ['orchestrator', 'implementation', 'verification', 'fork'] },
+    web_search:   { mutates: false, roles: ['orchestrator', 'implementation', 'verification', 'fork'] },
+  }
+
   // Register native tools as resident capabilities
   const residentCapabilities: OperationalCapability[] = nativeTools.map(tool => ({
     id: tool.name,
@@ -88,6 +103,8 @@ export async function createDefaultToolRegistry(args: {
     description: tool.description,
     schema: tool.schema,
     run: tool.run as (input: unknown, context: ToolContext) => Promise<ToolResult>,
+    mutates: nativeToolAnnotations[tool.name]?.mutates ?? false,
+    roles: nativeToolAnnotations[tool.name]?.roles ?? ['orchestrator'],
   }))
 
   registry.registerResidentCapabilities(residentCapabilities)
@@ -107,6 +124,8 @@ export async function createDefaultToolRegistry(args: {
     description: searchTool.description,
     schema: searchTool.schema,
     run: searchTool.run as (input: unknown, context: ToolContext) => Promise<ToolResult>,
+    mutates: false,
+    roles: ['orchestrator', 'implementation', 'verification', 'fork'],
   }])
 
   // Also add to toolsStore so find() works
