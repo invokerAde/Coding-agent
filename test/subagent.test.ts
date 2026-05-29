@@ -1,0 +1,495 @@
+import { describe, it, beforeEach, afterEach } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
+import path from 'node:path'
+import { MINI_CODE_DIR } from '../src/config.js'
+import {
+  formatTaskNotification,
+  parseTaskNotification,
+  generateAgentId,
+} from '../src/subagents/types.js'
+import type { TaskNotification } from '../src/subagents/types.js'
+import { getBoilerplateForType } from '../src/subagents/boilerplate.js'
+import { ToolRegistry } from '../src/tool.js'
+import type { OperationalCapability } from '../src/tool.js'
+import { createAgentTaskTool } from '../src/tools/agent-tool.js'
+import { z } from 'zod'
+import {
+  appendAgentLogEntry,
+  readAgentLog,
+  writeAgentRecord,
+  hasUnclosedToolCall,
+} from '../src/subagents/store.js'
+import { createSubagentRuntime } from '../src/subagents/runtime.js'
+import type { ModelAdapter } from '../src/types.js'
+
+const TEST_DIR = path.join(MINI_CODE_DIR, '_subagent_test_')
+const TEST_SESSION = 'test-session'
+const TEST_AGENT = 'agent-test0001'
+
+// Derive the subagent dir the store will actually use
+function storeTestDir(): string {
+  const projectName = TEST_DIR.replace(/[/\\:]+/g, '-').replace(/^-+/, '')
+  return path.join(MINI_CODE_DIR, 'subagents', projectName)
+}
+
+let storeCleanupDir: string
+
+beforeEach(async () => {
+  await mkdir(TEST_DIR, { recursive: true })
+  storeCleanupDir = storeTestDir()
+})
+
+afterEach(async () => {
+  await rm(TEST_DIR, { recursive: true, force: true })
+  try {
+    await rm(storeCleanupDir, { recursive: true, force: true })
+  } catch {
+    // best-effort cleanup
+  }
+})
+
+// ── Factory helpers ──
+
+function makeAnnotatedCap(
+  name: string,
+  opts: { mutates?: boolean; roles?: string[] } = {},
+): OperationalCapability {
+  return {
+    id: name,
+    name,
+    source: 'builtin',
+    kind: 'native',
+    searchHints: [name],
+    deferPolicy: 'resident',
+    isEnabled: true,
+    priority: 100,
+    inputSchema: { type: 'object', properties: {} },
+    description: `Tool: ${name}`,
+    mutates: opts.mutates ?? false,
+    roles: opts.roles as Array<'orchestrator' | 'implementation' | 'verification' | 'fork'> | undefined,
+  }
+}
+
+// ── 1. XML Notification Serialization ──
+
+describe('XML Notification Serialization', () => {
+  it('formatTaskNotification produces valid XML with all fields', () => {
+    const notification: TaskNotification = {
+      taskId: 'agent-abc12345',
+      status: 'completed',
+      summary: 'Refactored utils.ts',
+      result: 'Moved helpers to a separate module.',
+    }
+
+    const xml = formatTaskNotification(notification)
+
+    assert.ok(xml.includes('<task-notification>'))
+    assert.ok(xml.includes('<task-id>agent-abc12345</task-id>'))
+    assert.ok(xml.includes('<status>completed</status>'))
+    assert.ok(xml.includes('<summary>Refactored utils.ts</summary>'))
+    assert.ok(xml.includes('<result>Moved helpers to a separate module.</result>'))
+    assert.ok(xml.includes('</task-notification>'))
+  })
+
+  it('parseTaskNotification correctly round-trips', () => {
+    const original: TaskNotification = {
+      taskId: 'agent-xyz00001',
+      status: 'failed',
+      summary: 'Build error',
+      result: 'TypeError: undefined is not a function',
+    }
+
+    const xml = formatTaskNotification(original)
+    const parsed = parseTaskNotification(xml)
+
+    assert.ok(parsed)
+    assert.equal(parsed!.taskId, original.taskId)
+    assert.equal(parsed!.status, original.status)
+    assert.equal(parsed!.summary, original.summary)
+    assert.equal(parsed!.result, original.result)
+  })
+
+  it('parseTaskNotification returns null for invalid XML', () => {
+    assert.equal(parseTaskNotification('not xml at all'), null)
+    assert.equal(parseTaskNotification('<div>no task fields</div>'), null)
+    assert.equal(parseTaskNotification('<task-id>x</task-id>'), null) // missing status/summary/result
+  })
+
+  it('generateAgentId produces unique prefixed IDs', () => {
+    const ids = new Set<string>()
+    for (let i = 0; i < 100; i++) {
+      const id = generateAgentId()
+      ids.add(id)
+      assert.ok(id.startsWith('agent-'))
+      assert.equal(id.length, 'agent-'.length + 8)
+    }
+    // All 100 should be unique (8 random chars has 36^8 space, collision extremely unlikely)
+    assert.equal(ids.size, 100)
+  })
+})
+
+// ── 2. Boilerplate Prompts ──
+
+describe('Boilerplate Prompts', () => {
+  const sharedRules = [
+    'You are a subagent. You CANNOT create other subagents.',
+    'Your response MUST begin with "Scope:"',
+    'Report in 500 words or fewer.',
+    'Do not repeat tool calls already made in the parent context',
+  ]
+
+  for (const rule of sharedRules) {
+    const typeToLabel: Record<string, string> = {
+      implementation: 'implementation',
+      verification: 'verification',
+      fork: 'fork',
+    }
+
+    for (const [stype, label] of Object.entries(typeToLabel)) {
+      it(`${label} prompt includes "${rule.slice(0, 40)}..."`, () => {
+        const prompt = getBoilerplateForType(stype as 'implementation' | 'verification' | 'fork')
+        assert.ok(prompt.includes(rule))
+      })
+    }
+  }
+
+  it('implementation prompt includes editing guidance', () => {
+    const prompt = getBoilerplateForType('implementation')
+    assert.ok(prompt.includes('write and edit code'))
+    assert.ok(prompt.includes('file editing tools'))
+  })
+
+  it('verification prompt prohibits writing', () => {
+    const prompt = getBoilerplateForType('verification')
+    assert.ok(prompt.includes('CANNOT write files'))
+    assert.ok(prompt.includes('read_file'))
+    assert.ok(prompt.includes('grep_files'))
+  })
+
+  it('fork prompt mentions inherited context', () => {
+    const prompt = getBoilerplateForType('fork')
+    assert.ok(prompt.includes('inherited the conversation history'))
+    assert.ok(prompt.includes('snapshot'))
+  })
+
+  it('all types include shared contract rules', () => {
+    for (const stype of ['implementation', 'verification', 'fork'] as const) {
+      const prompt = getBoilerplateForType(stype)
+      assert.ok(prompt.includes('CANNOT create other subagents'))
+      assert.ok(prompt.includes('Scope:'))
+      assert.ok(prompt.includes('500 words'))
+    }
+  })
+})
+
+// ── 3. Side-Chain Store ──
+
+describe('Side-Chain Store', () => {
+  it('appendAgentLogEntry + readAgentLog round-trip', async () => {
+    await appendAgentLogEntry(TEST_DIR, TEST_SESSION, TEST_AGENT, {
+      timestamp: '2025-01-01T00:00:00.000Z',
+      type: 'message',
+      message: { role: 'assistant', content: 'hello from subagent' },
+    })
+
+    const log = await readAgentLog(TEST_DIR, TEST_SESSION, TEST_AGENT)
+    assert.equal(log.messages.length, 1)
+    assert.equal(log.messages[0]!.role, 'assistant')
+    assert.equal(log.messages[0]!.content, 'hello from subagent')
+  })
+
+  it('readAgentLog returns null record for non-existent agent', async () => {
+    const log = await readAgentLog(TEST_DIR, TEST_SESSION, 'agent-nonexist')
+    assert.equal(log.record, null)
+    assert.equal(log.messages.length, 0)
+    assert.equal(log.lastNotification, null)
+    assert.equal(log.lastMessageEntry, null)
+  })
+
+  it('hasUnclosedToolCall detects unclosed tool_call', async () => {
+    await appendAgentLogEntry(TEST_DIR, TEST_SESSION, TEST_AGENT, {
+      timestamp: '2025-01-01T00:00:00.000Z',
+      type: 'message',
+      message: {
+        role: 'assistant_tool_call',
+        toolUseId: 'toolu_001',
+        toolName: 'read_file',
+        input: { file: 'test.txt' },
+      },
+    })
+
+    const unclosed = await hasUnclosedToolCall(TEST_DIR, TEST_SESSION, TEST_AGENT)
+    assert.equal(unclosed, true)
+  })
+
+  it('hasUnclosedToolCall returns false for closed sequences', async () => {
+    // Append a tool_call followed by a tool_result (closed sequence)
+    await appendAgentLogEntry(TEST_DIR, TEST_SESSION, TEST_AGENT, {
+      timestamp: '2025-01-01T00:00:00.000Z',
+      type: 'message',
+      message: {
+        role: 'assistant_tool_call',
+        toolUseId: 'toolu_002',
+        toolName: 'read_file',
+        input: { file: 'test.txt' },
+      },
+    })
+    await appendAgentLogEntry(TEST_DIR, TEST_SESSION, TEST_AGENT, {
+      timestamp: '2025-01-01T00:00:01.000Z',
+      type: 'message',
+      message: {
+        role: 'tool_result',
+        toolUseId: 'toolu_002',
+        toolName: 'read_file',
+        content: 'file contents',
+        isError: false,
+      },
+    })
+
+    // Last message is tool_result, not tool_call — so unclosed should be false
+    const unclosed = await hasUnclosedToolCall(TEST_DIR, TEST_SESSION, TEST_AGENT)
+    assert.equal(unclosed, false)
+  })
+
+  it('writeAgentRecord + readAgentLog preserves record fields', async () => {
+    await writeAgentRecord(TEST_DIR, TEST_SESSION, {
+      agentId: TEST_AGENT,
+      sessionId: TEST_SESSION,
+      subagentType: 'implementation',
+      status: 'running',
+      permissionMode: 'acceptEdits',
+      model: 'claude-sonnet-4-20250514',
+      runInBackground: false,
+      createdAt: 1700000000000,
+    })
+
+    const log = await readAgentLog(TEST_DIR, TEST_SESSION, TEST_AGENT)
+    assert.ok(log.record)
+    assert.equal(log.record!.agentId, TEST_AGENT)
+    assert.equal(log.record!.sessionId, TEST_SESSION)
+    assert.equal(log.record!.subagentType, 'implementation')
+    assert.equal(log.record!.status, 'running')
+    assert.equal(log.record!.permissionMode, 'acceptEdits')
+    assert.equal(log.record!.model, 'claude-sonnet-4-20250514')
+    assert.equal(log.record!.runInBackground, false)
+    assert.equal(log.record!.createdAt, 1700000000000)
+  })
+})
+
+// ── 4. Tool Filtering ──
+
+describe('Tool Filtering', () => {
+  it('agent_task hidden from all subagent roles', () => {
+    const registry = new ToolRegistry([], {}, undefined)
+    registry.registerResidentCapabilities([
+      makeAnnotatedCap('agent_task', { mutates: true, roles: ['orchestrator'] }),
+      makeAnnotatedCap('read_file', { roles: ['orchestrator', 'implementation', 'verification', 'fork'] }),
+    ])
+
+    for (const role of ['implementation', 'verification', 'fork'] as const) {
+      const compiled = registry.compileVisibleTools({
+        activatedCapabilities: new Set(),
+        agentRole: role,
+        agentPermissionMode: 'readOnly',
+      })
+      const names = compiled.residentTools.map(t => t.name)
+      assert.ok(!names.includes('agent_task'), `agent_task should be hidden from ${role}`)
+      assert.ok(names.includes('read_file'), `read_file should be visible to ${role}`)
+    }
+  })
+
+  it('readOnly verification subagent cannot see mutating tools', () => {
+    const registry = new ToolRegistry([], {}, undefined)
+    registry.registerResidentCapabilities([
+      makeAnnotatedCap('list_files', { roles: ['orchestrator', 'implementation', 'verification', 'fork'] }),
+      makeAnnotatedCap('grep_files', { roles: ['orchestrator', 'implementation', 'verification', 'fork'] }),
+      makeAnnotatedCap('read_file', { roles: ['orchestrator', 'implementation', 'verification', 'fork'] }),
+      makeAnnotatedCap('write_file', { mutates: true, roles: ['orchestrator', 'implementation'] }),
+      makeAnnotatedCap('edit_file', { mutates: true, roles: ['orchestrator', 'implementation'] }),
+      makeAnnotatedCap('run_command', { mutates: true, roles: ['orchestrator', 'implementation'] }),
+    ])
+
+    const compiled = registry.compileVisibleTools({
+      activatedCapabilities: new Set(),
+      agentRole: 'verification',
+      agentPermissionMode: 'readOnly',
+    })
+    const names = compiled.residentTools.map(t => t.name)
+
+    assert.ok(names.includes('list_files'))
+    assert.ok(names.includes('grep_files'))
+    assert.ok(names.includes('read_file'))
+    assert.ok(!names.includes('write_file'))
+    assert.ok(!names.includes('edit_file'))
+    assert.ok(!names.includes('run_command'))
+  })
+
+  it('acceptEdits implementation subagent can see mutating tools', () => {
+    const registry = new ToolRegistry([], {}, undefined)
+    registry.registerResidentCapabilities([
+      makeAnnotatedCap('read_file', { roles: ['orchestrator', 'implementation', 'verification', 'fork'] }),
+      makeAnnotatedCap('write_file', { mutates: true, roles: ['orchestrator', 'implementation'] }),
+      makeAnnotatedCap('run_command', { mutates: true, roles: ['orchestrator', 'implementation'] }),
+    ])
+
+    const compiled = registry.compileVisibleTools({
+      activatedCapabilities: new Set(),
+      agentRole: 'implementation',
+      agentPermissionMode: 'acceptEdits',
+    })
+    const names = compiled.residentTools.map(t => t.name)
+
+    assert.ok(names.includes('read_file'))
+    assert.ok(names.includes('write_file'))
+    assert.ok(names.includes('run_command'))
+  })
+
+  it('tools without explicit roles are visible to all subagent roles', () => {
+    const registry = new ToolRegistry([], {}, undefined)
+    registry.registerResidentCapabilities([
+      { ...makeAnnotatedCap('generic_tool'), roles: undefined },
+    ])
+
+    for (const role of ['implementation', 'verification', 'fork'] as const) {
+      const compiled = registry.compileVisibleTools({
+        activatedCapabilities: new Set(),
+        agentRole: role,
+        agentPermissionMode: 'readOnly',
+      })
+      const names = compiled.residentTools.map(t => t.name)
+      assert.ok(names.includes('generic_tool'), `generic_tool should be visible to ${role}`)
+    }
+  })
+})
+
+// ── 5. agent_task Schema Validation ──
+
+describe('agent_task Schema Validation', () => {
+  function getSchema() {
+    const tool = createAgentTaskTool({
+      cwd: TEST_DIR,
+      dispatch: async () => ({ ok: true, output: 'dispatched' }),
+    })
+    return tool.schema
+  }
+
+  it('accepts minimal valid input ({ description, prompt })', () => {
+    const schema = getSchema()
+    const result = schema.safeParse({ description: 'Fix bug', prompt: 'Fix the null pointer' })
+    assert.equal(result.success, true)
+    if (result.success) {
+      assert.equal(result.data.description, 'Fix bug')
+      assert.equal(result.data.prompt, 'Fix the null pointer')
+      assert.equal(result.data.subagent_type, 'fork')
+      assert.equal(result.data.run_in_background, false)
+    }
+  })
+
+  it('applies defaults (subagent_type=fork, run_in_background=false)', () => {
+    const schema = getSchema()
+    const result = schema.safeParse({ description: 'test', prompt: 'do something' })
+    assert.equal(result.success, true)
+    if (result.success) {
+      assert.equal(result.data.subagent_type, 'fork')
+      assert.equal(result.data.run_in_background, false)
+    }
+  })
+
+  it('rejects empty prompt', () => {
+    const schema = getSchema()
+    const result = schema.safeParse({ description: 'test', prompt: '' })
+    assert.equal(result.success, false)
+  })
+
+  it('rejects empty description', () => {
+    const schema = getSchema()
+    const result = schema.safeParse({ description: '', prompt: 'do something' })
+    assert.equal(result.success, false)
+  })
+
+  it('rejects invalid subagent_type', () => {
+    const schema = getSchema()
+    const result = schema.safeParse({
+      description: 'test',
+      prompt: 'do something',
+      subagent_type: 'invalid_type',
+    })
+    assert.equal(result.success, false)
+  })
+
+  it('rejects invalid permission_mode', () => {
+    const schema = getSchema()
+    const result = schema.safeParse({
+      description: 'test',
+      prompt: 'do something',
+      permission_mode: 'admin',
+    })
+    assert.equal(result.success, false)
+  })
+
+  it('accepts all valid subagent_types', () => {
+    const schema = getSchema()
+    for (const stype of ['implementation', 'verification', 'fork']) {
+      const result = schema.safeParse({
+        description: 'test',
+        prompt: 'do something',
+        subagent_type: stype,
+      })
+      assert.equal(result.success, true, `should accept subagent_type=${stype}`)
+      if (result.success) {
+        assert.equal(result.data.subagent_type, stype)
+      }
+    }
+  })
+})
+
+// ── 6. Subagent Sync Execution (integration-style) ──
+
+describe('Subagent Sync Execution', () => {
+  it('runs a subagent with a mock model and returns a properly formatted TaskNotification', async () => {
+    const registry = new ToolRegistry([])
+
+    const mockModel: ModelAdapter = {
+      async next(_messages) {
+        return {
+          type: 'assistant',
+          content: 'Scope: test done\n\nAll checks passed.',
+          kind: 'final' as const,
+        }
+      },
+    }
+
+    const result = await createSubagentRuntime({
+      subagentType: 'implementation',
+      permissionMode: 'acceptEdits',
+      model: 'claude-sonnet-4-20250514',
+      prompt: 'Run a simple test task.',
+      description: 'test-task',
+      runInBackground: false,
+      parentSessionId: TEST_SESSION,
+      cwd: TEST_DIR,
+      modelAdapter: mockModel,
+      tools: registry,
+    })
+
+    assert.ok(result.agentId.startsWith('agent-'))
+    assert.equal(result.record.subagentType, 'implementation')
+    assert.equal(result.record.status, 'completed')
+    assert.ok(result.record.completedAt)
+    assert.ok(result.record.taskNotification)
+
+    const notification = result.taskNotification
+    assert.equal(notification.status, 'completed')
+    assert.ok(notification.summary.length > 0)
+    assert.ok(notification.result.length > 0)
+    assert.ok(notification.result.includes('All checks passed.'))
+
+    // Verify the XML output is parseable
+    const xml = formatTaskNotification(notification)
+    const parsed = parseTaskNotification(xml)
+    assert.ok(parsed)
+    assert.equal(parsed!.taskId, notification.taskId)
+    assert.equal(parsed!.status, 'completed')
+  })
+})
