@@ -21,6 +21,23 @@ function makeResidentCap(name: string): OperationalCapability {
   }
 }
 
+function makeSkillCap(name: string, overrides: Partial<OperationalCapability> = {}): OperationalCapability {
+  return {
+    id: name,
+    name,
+    source: 'project',
+    kind: 'skill',
+    searchHints: [name, 'skill'],
+    deferPolicy: 'deferred',
+    isEnabled: true,
+    priority: 80,
+    inputSchema: { type: 'object', properties: {} },
+    description: `Skill: ${name}`,
+    instructionPrompt: `INSTRUCTION PROMPT FOR ${name}`,
+    ...overrides,
+  }
+}
+
 function makeDeferredCap(name: string, overrides: Partial<OperationalCapability> = {}): OperationalCapability {
   return {
     id: name,
@@ -229,8 +246,10 @@ describe('ToolRegistry capability system', () => {
     ])
 
     // Simulate what registry_search does internally
-    const activated = registry.activateCapability('exact_match_tool')
-    assert.ok(activated, 'should activate on exact match')
+    const result = registry.activateCapability('exact_match_tool')
+    assert.ok(result, 'should activate on exact match')
+    assert.ok(result!.capability, 'should return capability')
+    assert.deepEqual(result!.evicted, [])
 
     assert.equal(registry.isActivated('exact_match_tool'), true)
     assert.ok(registry.getActivatedCapabilityIds().includes('exact_match_tool'))
@@ -337,5 +356,342 @@ describe('ToolRegistry capability system', () => {
     const r2 = await registry.execute('read_mcp_resource', { server: 'srv', uri: 'file:///data' }, { cwd: '/test' })
     assert.equal(r2.ok, true)
     assert.ok(r2.output.includes('srv/file:///data'))
+  })
+
+  // ── Skill LRU Cache ──
+
+  it('activating 4 skills keeps only the 3 most recent', () => {
+    const registry = new ToolRegistry([])
+    registry.registerDeferredCapabilities([
+      makeSkillCap('skill_a'),
+      makeSkillCap('skill_b'),
+      makeSkillCap('skill_c'),
+      makeSkillCap('skill_d'),
+    ])
+
+    // Activate A, B, C first
+    registry.activateCapability('skill_a')
+    registry.activateCapability('skill_b')
+    registry.activateCapability('skill_c')
+
+    assert.equal(registry.isActivated('skill_a'), true)
+    assert.equal(registry.isActivated('skill_b'), true)
+    assert.equal(registry.isActivated('skill_c'), true)
+
+    // Activate D — should evict A (oldest)
+    const result = registry.activateCapability('skill_d')
+    assert.ok(result)
+    assert.deepEqual(result!.evicted, ['skill_a'])
+
+    // A should be deactivated, B/C/D active
+    assert.equal(registry.isActivated('skill_a'), false)
+    assert.equal(registry.isActivated('skill_b'), true)
+    assert.equal(registry.isActivated('skill_c'), true)
+    assert.equal(registry.isActivated('skill_d'), true)
+  })
+
+  it('evicted skill disappears from getActivatedCapabilityIds', () => {
+    const registry = new ToolRegistry([])
+    registry.registerDeferredCapabilities([
+      makeSkillCap('skill_a'),
+      makeSkillCap('skill_b'),
+      makeSkillCap('skill_c'),
+      makeSkillCap('skill_d'),
+    ])
+
+    registry.activateCapability('skill_a')
+    registry.activateCapability('skill_b')
+    registry.activateCapability('skill_c')
+    registry.activateCapability('skill_d') // evicts A
+
+    const ids = registry.getActivatedCapabilityIds()
+    assert.ok(!ids.includes('skill_a'))
+    assert.ok(ids.includes('skill_b'))
+    assert.ok(ids.includes('skill_c'))
+    assert.ok(ids.includes('skill_d'))
+  })
+
+  it('evicted skill only appears in shadowTools, not activatedTools', () => {
+    const registry = new ToolRegistry([])
+    registry.registerDeferredCapabilities([
+      makeSkillCap('skill_a'),
+      makeSkillCap('skill_b'),
+      makeSkillCap('skill_c'),
+      makeSkillCap('skill_d'),
+    ])
+
+    registry.activateCapability('skill_a')
+    registry.activateCapability('skill_b')
+    registry.activateCapability('skill_c')
+    registry.activateCapability('skill_d') // evicts A
+
+    const compiled = registry.compileVisibleTools({
+      activatedCapabilities: new Set(registry.getActivatedCapabilityIds()),
+    })
+
+    // All 4 still have shadow entries
+    const shadowNames = compiled.shadowTools.map(t => t.name)
+    assert.ok(shadowNames.includes('skill_a'))
+    assert.ok(shadowNames.includes('skill_b'))
+    assert.ok(shadowNames.includes('skill_c'))
+    assert.ok(shadowNames.includes('skill_d'))
+
+    // Only B, C, D in activatedTools
+    const activatedNames = compiled.activatedTools.map(t => t.name)
+    assert.ok(!activatedNames.includes('skill_a'), 'evicted skill should not be in activatedTools')
+    assert.ok(activatedNames.includes('skill_b'))
+    assert.ok(activatedNames.includes('skill_c'))
+    assert.ok(activatedNames.includes('skill_d'))
+  })
+
+  it('evicted skill not in getActivatedSkillPrompts', () => {
+    const registry = new ToolRegistry([])
+    registry.registerDeferredCapabilities([
+      makeSkillCap('skill_a'),
+      makeSkillCap('skill_b'),
+      makeSkillCap('skill_c'),
+      makeSkillCap('skill_d'),
+    ])
+
+    registry.activateCapability('skill_a')
+    registry.activateCapability('skill_b')
+    registry.activateCapability('skill_c')
+    registry.activateCapability('skill_d') // evicts A
+
+    const prompts = registry.getActivatedSkillPrompts()
+    assert.equal(prompts.length, 3)
+    assert.ok(!prompts.some(p => p.includes('FOR skill_a')))
+    assert.ok(prompts.some(p => p.includes('FOR skill_b')))
+    assert.ok(prompts.some(p => p.includes('FOR skill_c')))
+    assert.ok(prompts.some(p => p.includes('FOR skill_d')))
+  })
+
+  it('MCP tool activation does not trigger skill LRU eviction', () => {
+    const registry = new ToolRegistry([])
+    registry.registerDeferredCapabilities([
+      makeSkillCap('skill_a'),
+      makeSkillCap('skill_b'),
+      makeSkillCap('skill_c'),
+      makeDeferredCap('mcp__test__tool'),
+    ])
+
+    registry.activateCapability('skill_a')
+    registry.activateCapability('skill_b')
+    registry.activateCapability('skill_c')
+
+    // Activate MCP tool — should NOT evict any skill
+    const result = registry.activateCapability('mcp__test__tool')
+    assert.ok(result)
+    assert.deepEqual(result!.evicted, [])
+
+    assert.equal(registry.isActivated('skill_a'), true)
+    assert.equal(registry.isActivated('skill_b'), true)
+    assert.equal(registry.isActivated('skill_c'), true)
+    assert.equal(registry.isActivated('mcp__test__tool'), true)
+  })
+
+  it('re-activating an already active skill refreshes LRU position', () => {
+    const registry = new ToolRegistry([])
+    registry.registerDeferredCapabilities([
+      makeSkillCap('skill_a'),
+      makeSkillCap('skill_b'),
+      makeSkillCap('skill_c'),
+      makeSkillCap('skill_d'),
+    ])
+
+    registry.activateCapability('skill_a')
+    registry.activateCapability('skill_b')
+    registry.activateCapability('skill_c')
+
+    // Re-activate A — this should move A to the most-recent end
+    const result = registry.activateCapability('skill_a')
+    assert.ok(result)
+    assert.deepEqual(result!.evicted, [])
+
+    // Now activate D — should evict B (oldest), not A
+    const result2 = registry.activateCapability('skill_d')
+    assert.ok(result2)
+    assert.deepEqual(result2!.evicted, ['skill_b'])
+
+    assert.equal(registry.isActivated('skill_a'), true)
+    assert.equal(registry.isActivated('skill_b'), false)
+    assert.equal(registry.isActivated('skill_c'), true)
+    assert.equal(registry.isActivated('skill_d'), true)
+  })
+
+  it('execute() on activated skill touches LRU and returns success', async () => {
+    const registry = new ToolRegistry([])
+    registry.registerDeferredCapabilities([
+      makeSkillCap('skill_a'),
+      makeSkillCap('skill_b'),
+      makeSkillCap('skill_c'),
+      makeSkillCap('skill_d'),
+    ])
+
+    registry.activateCapability('skill_a')
+    registry.activateCapability('skill_b')
+    registry.activateCapability('skill_c')
+
+    // Model calls skill_a — should touch LRU and return success
+    const result = await registry.execute('skill_a', {}, { cwd: '/test' })
+    assert.equal(result.ok, true)
+    assert.ok(result.output.includes('skill_a'))
+    assert.ok(result.output.includes('active'))
+
+    // Now activate D — should evict B (oldest after A got touched)
+    const actResult = registry.activateCapability('skill_d')
+    assert.deepEqual(actResult!.evicted, ['skill_b'])
+
+    assert.equal(registry.isActivated('skill_a'), true)
+    assert.equal(registry.isActivated('skill_b'), false)
+    assert.equal(registry.isActivated('skill_c'), true)
+    assert.equal(registry.isActivated('skill_d'), true)
+  })
+
+  it('execute() on evicted skill returns shadow interception', async () => {
+    const registry = new ToolRegistry([])
+    registry.registerDeferredCapabilities([
+      makeSkillCap('skill_a'),
+      makeSkillCap('skill_b'),
+      makeSkillCap('skill_c'),
+      makeSkillCap('skill_d'),
+    ])
+
+    registry.activateCapability('skill_a')
+    registry.activateCapability('skill_b')
+    registry.activateCapability('skill_c')
+    registry.activateCapability('skill_d') // evicts A
+
+    // skill_a is now evicted — calling it should return shadow interception
+    const result = await registry.execute('skill_a', {}, { cwd: '/test' })
+    assert.equal(result.ok, false)
+    assert.ok(result.output.includes('[DEFERRED CAPABILITY]'))
+    assert.ok(result.output.includes('registry_search'))
+  })
+
+  it('getActivatedSkillPrompts returns in LRU order (oldest first)', () => {
+    const registry = new ToolRegistry([])
+    registry.registerDeferredCapabilities([
+      makeSkillCap('skill_a'),
+      makeSkillCap('skill_b'),
+      makeSkillCap('skill_c'),
+    ])
+
+    registry.activateCapability('skill_a')
+    registry.activateCapability('skill_b')
+    registry.activateCapability('skill_c')
+
+    // Touch A to move it to end → order should be B, C, A
+    registry.touchActivatedSkill('skill_a')
+
+    const prompts = registry.getActivatedSkillPrompts()
+    assert.equal(prompts.length, 3)
+    assert.ok(prompts[0]!.includes('FOR skill_b'), 'oldest should be first')
+    assert.ok(prompts[1]!.includes('FOR skill_c'))
+    assert.ok(prompts[2]!.includes('FOR skill_a'), 'most recent should be last')
+  })
+})
+
+describe('ToolRegistry agent role filtering', () => {
+  function makeAnnotatedCap(name: string, mutates: boolean, roles: string[]): OperationalCapability {
+    return {
+      id: name,
+      name,
+      source: 'builtin',
+      kind: 'native',
+      searchHints: [name],
+      deferPolicy: 'resident',
+      isEnabled: true,
+      priority: 100,
+      inputSchema: { type: 'object', properties: {} },
+      description: `Tool: ${name}`,
+      mutates,
+      roles: roles as Array<'orchestrator' | 'implementation' | 'verification' | 'fork'>,
+    }
+  }
+
+  it('hides agent_task from all subagent roles', () => {
+    const registry = new ToolRegistry([], {}, undefined)
+    registry.registerResidentCapabilities([
+      makeAnnotatedCap('agent_task', true, ['orchestrator']),
+      makeAnnotatedCap('read_file', false, ['orchestrator', 'implementation', 'verification', 'fork']),
+    ])
+
+    for (const role of ['implementation', 'verification', 'fork'] as const) {
+      const compiled = registry.compileVisibleTools({
+        activatedCapabilities: new Set(),
+        agentRole: role,
+        agentPermissionMode: 'readOnly',
+      })
+      const names = compiled.residentTools.map(t => t.name)
+      assert.ok(!names.includes('agent_task'), `agent_task should be hidden from ${role}`)
+      assert.ok(names.includes('read_file'), `read_file should be visible to ${role}`)
+    }
+  })
+
+  it('readOnly verification subagent cannot see mutating tools', () => {
+    const registry = new ToolRegistry([], {}, undefined)
+    registry.registerResidentCapabilities([
+      makeAnnotatedCap('list_files', false, ['orchestrator', 'implementation', 'verification', 'fork']),
+      makeAnnotatedCap('grep_files', false, ['orchestrator', 'implementation', 'verification', 'fork']),
+      makeAnnotatedCap('read_file', false, ['orchestrator', 'implementation', 'verification', 'fork']),
+      makeAnnotatedCap('write_file', true, ['orchestrator', 'implementation']),
+      makeAnnotatedCap('edit_file', true, ['orchestrator', 'implementation']),
+      makeAnnotatedCap('run_command', true, ['orchestrator', 'implementation']),
+    ])
+
+    const verif = registry.compileVisibleTools({
+      activatedCapabilities: new Set(),
+      agentRole: 'verification',
+      agentPermissionMode: 'readOnly',
+    })
+    const names = verif.residentTools.map(t => t.name)
+
+    assert.ok(names.includes('list_files'))
+    assert.ok(names.includes('grep_files'))
+    assert.ok(names.includes('read_file'))
+    assert.ok(!names.includes('write_file'))
+    assert.ok(!names.includes('edit_file'))
+    assert.ok(!names.includes('run_command'))
+  })
+
+  it('acceptEdits implementation subagent can see mutating tools', () => {
+    const registry = new ToolRegistry([], {}, undefined)
+    registry.registerResidentCapabilities([
+      makeAnnotatedCap('read_file', false, ['orchestrator', 'implementation', 'verification', 'fork']),
+      makeAnnotatedCap('write_file', true, ['orchestrator', 'implementation']),
+      makeAnnotatedCap('run_command', true, ['orchestrator', 'implementation']),
+    ])
+
+    const impl = registry.compileVisibleTools({
+      activatedCapabilities: new Set(),
+      agentRole: 'implementation',
+      agentPermissionMode: 'acceptEdits',
+    })
+    const names = impl.residentTools.map(t => t.name)
+
+    assert.ok(names.includes('read_file'))
+    assert.ok(names.includes('write_file'))
+    assert.ok(names.includes('run_command'))
+  })
+
+  it('tools without explicit roles are visible to all subagent roles', () => {
+    const registry = new ToolRegistry([], {}, undefined)
+    registry.registerResidentCapabilities([
+      {
+        ...makeAnnotatedCap('generic_tool', false, ['orchestrator', 'implementation', 'verification', 'fork']),
+        roles: undefined, // no explicit roles = visible to all
+      },
+    ])
+
+    for (const role of ['implementation', 'verification', 'fork'] as const) {
+      const compiled = registry.compileVisibleTools({
+        activatedCapabilities: new Set(),
+        agentRole: role,
+        agentPermissionMode: 'readOnly',
+      })
+      const names = compiled.residentTools.map(t => t.name)
+      assert.ok(names.includes('generic_tool'), `generic_tool should be visible to ${role}`)
+    }
   })
 })

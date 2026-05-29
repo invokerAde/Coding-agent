@@ -53,6 +53,10 @@ export interface OperationalCapability {
   searchHints: string[]
   /** When-to-use guidance shown after activation */
   whenToUse?: string
+  /** Roles that can see this tool. If undefined, visible to all roles including subagents. */
+  roles?: Array<'orchestrator' | 'implementation' | 'verification' | 'fork'>
+  /** Whether this tool mutates filesystem state. Used for readOnly permission filtering. */
+  mutates?: boolean
   /** Defer policy: resident = always visible full schema, deferred = shadow until activated */
   deferPolicy: DeferPolicy
   /** Whether this capability is currently enabled */
@@ -82,6 +86,12 @@ export interface OperationalCapability {
   mcpToolName?: string
 }
 
+export interface ActivateResult {
+  capability: OperationalCapability
+  /** IDs of skills evicted from the LRU cache (max 3 active skills) */
+  evicted: string[]
+}
+
 // ── Context for compileVisibleTools ──
 
 export interface CapabilityVisibilityContext {
@@ -90,6 +100,10 @@ export interface CapabilityVisibilityContext {
   featureFlags?: Record<string, boolean>
   /** Set of capability IDs that have been activated this session */
   activatedCapabilities: Set<string>
+  /** When set, filter tools to those visible to this agent role. 'orchestrator' sees all. */
+  agentRole?: 'orchestrator' | 'implementation' | 'verification' | 'fork'
+  /** When agentRole is set, 'readOnly' filters out mutates=true tools. */
+  agentPermissionMode?: 'readOnly' | 'acceptEdits'
 }
 
 // ── Compiled tool list output ──
@@ -116,6 +130,9 @@ export class ToolRegistry {
   // ── Capability registry ──
   private capabilities: OperationalCapability[] = []
   private activatedIds: Set<string> = new Set()
+  /** Skill-only LRU: most-recently-used at end, oldest at front */
+  private activatedSkillLru: string[] = []
+  private static readonly SKILL_LRU_MAX = 3
 
   constructor(
     tools: ToolDefinition[],
@@ -197,14 +214,14 @@ export class ToolRegistry {
     return this.capabilities
   }
 
-  /** Activate a deferred capability by ID */
-  activateCapability(id: string): OperationalCapability | null {
+  /** Activate a deferred capability by ID. Returns structured result with evicted skill IDs. */
+  activateCapability(id: string): ActivateResult | null {
     const cap = this.capabilities.find(c => c.id === id)
     if (!cap || cap.deferPolicy === 'resident') return null
 
     this.activatedIds.add(id)
 
-    // Register the full tool definition for execute()
+    // Register the full tool definition for execute() (MCP tools only)
     if (cap.schema && cap.run) {
       const existing = this.toolsStore.find(t => t.name === id)
       if (!existing) {
@@ -218,7 +235,14 @@ export class ToolRegistry {
       }
     }
 
-    return cap
+    // Skill LRU tracking (MCP tools not affected)
+    let evicted: string[] = []
+    if (cap.kind === 'skill') {
+      this.touchActivatedSkill(id)
+      evicted = this.enforceSkillLruLimit()
+    }
+
+    return { capability: cap, evicted }
   }
 
   /** Check if a capability is activated */
@@ -226,17 +250,52 @@ export class ToolRegistry {
     return this.activatedIds.has(id)
   }
 
+  /** Move an activated skill to the most-recent end of the LRU. No-op for non-skills or unactivated. */
+  touchActivatedSkill(id: string): void {
+    const cap = this.capabilities.find(c => c.id === id)
+    if (!cap || cap.kind !== 'skill' || !this.activatedIds.has(id)) return
+    const idx = this.activatedSkillLru.indexOf(id)
+    if (idx >= 0) {
+      this.activatedSkillLru.splice(idx, 1)
+    }
+    this.activatedSkillLru.push(id)
+  }
+
+  /** Fully deactivate a capability: remove from activatedIds, LRU, and toolsStore. */
+  deactivateCapability(id: string): void {
+    this.activatedIds.delete(id)
+    const toolIdx = this.toolsStore.findIndex(t => t.name === id)
+    if (toolIdx >= 0) {
+      this.toolsStore.splice(toolIdx, 1)
+    }
+    const lruIdx = this.activatedSkillLru.indexOf(id)
+    if (lruIdx >= 0) {
+      this.activatedSkillLru.splice(lruIdx, 1)
+    }
+  }
+
+  /** Evict oldest skills when active skill count exceeds SKILL_LRU_MAX. Returns evicted IDs. */
+  enforceSkillLruLimit(): string[] {
+    const evicted: string[] = []
+    while (this.activatedSkillLru.length > ToolRegistry.SKILL_LRU_MAX) {
+      const oldest = this.activatedSkillLru.shift()!
+      this.deactivateCapability(oldest)
+      evicted.push(oldest)
+    }
+    return evicted
+  }
+
   /** Get all activated capability IDs for compileVisibleTools context */
   getActivatedCapabilityIds(): string[] {
     return [...this.activatedIds]
   }
 
-  /** Get activated skill instruction prompts for context injection */
+  /** Get activated skill instruction prompts in LRU order (oldest first, newest last). */
   getActivatedSkillPrompts(): string[] {
     const prompts: string[] = []
-    for (const id of this.activatedIds) {
+    for (const id of this.activatedSkillLru) {
       const cap = this.capabilities.find(c => c.id === id)
-      if (cap?.kind === 'skill' && cap.instructionPrompt) {
+      if (cap?.instructionPrompt) {
         prompts.push(cap.instructionPrompt)
       }
     }
@@ -270,9 +329,24 @@ export class ToolRegistry {
       return true
     })
 
+    // 1b. Filter by agent role and permission mode
+    const eligibleForRole = context.agentRole && context.agentRole !== 'orchestrator'
+      ? eligible.filter(cap => {
+          // agent_task is NEVER visible to subagents
+          if (cap.id === 'agent_task') return false
+          // If cap has explicit roles, check if subagent role is included
+          if (cap.roles && cap.roles.length > 0) {
+            if (!cap.roles.includes(context.agentRole!)) return false
+          }
+          // If readOnly mode, hide tools that mutate
+          if (context.agentPermissionMode === 'readOnly' && cap.mutates) return false
+          return true
+        })
+      : eligible
+
     // 2. Dedup: by name, higher priority wins (native > project > user > mcp/plugin)
     const deduped = new Map<string, OperationalCapability>()
-    for (const cap of eligible) {
+    for (const cap of eligibleForRole) {
       const existing = deduped.get(cap.name)
       if (!existing || cap.priority > existing.priority) {
         deduped.set(cap.name, cap)
@@ -344,6 +418,16 @@ export class ToolRegistry {
           `Call registry_search with a query describing what you need.`,
           `Suggested search: registry_search({ query: "${hints}" })`,
         ].join('\n'),
+      }
+    }
+
+    // Activated skill: touch LRU and return success (skills have no executable run())
+    const activatedCap = this.capabilities.find(c => c.id === toolName)
+    if (activatedCap?.kind === 'skill' && this.activatedIds.has(toolName)) {
+      this.touchActivatedSkill(toolName)
+      return {
+        ok: true,
+        output: `Skill "${toolName}" is active. Continue applying its instructions.`,
       }
     }
 
