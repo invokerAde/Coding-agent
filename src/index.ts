@@ -9,7 +9,7 @@ import {
   tryHandleLocalCommand,
 } from './cli-commands.js'
 import { loadRuntimeConfig, type RuntimeConfig } from './config.js'
-import { forkSession, generateTurnId } from './session.js'
+import { forkSession, generateTurnId, type RecoveredSubagentNotification } from './session.js'
 import { maybeHandleManagementCommand } from './manage-cli.js'
 import { summarizeMcpServers } from './mcp-status.js'
 import { MockModelAdapter } from './mock-model.js'
@@ -17,6 +17,9 @@ import { PermissionManager } from './permissions.js'
 import type { CompilerDeps } from './context-compiler.js'
 import { loadEphemeralKnowledge, type EphemeralKnowledgeBlock } from './memory.js'
 import { createDefaultToolRegistry, hydrateMcpTools } from './tools/index.js'
+import { createAgentTaskTool } from './tools/agent-tool.js'
+import { createAgentTaskDispatch } from './subagents/dispatch.js'
+import type { ToolContext, ToolResult } from './tool.js'
 import type { ChatMessage } from './types.js'
 import { renderBanner } from './ui.js'
 import { runTtyApp } from './tty-app.js'
@@ -92,6 +95,45 @@ async function main(): Promise<void> {
     process.env.MINI_CODE_MODEL_MODE === 'mock'
       ? new MockModelAdapter()
       : new AnthropicModelAdapter(tools, () => loadRuntimeConfig(cwd))
+
+  // Wire agent_task dispatch
+  const pendingSubagentNotifications: RecoveredSubagentNotification[] = []
+
+  const dispatchArgs = {
+    cwd,
+    modelAdapter: model,
+    tools,
+    permissions,
+    sessionId: '',
+    onBackgroundComplete(notification: RecoveredSubagentNotification) {
+      pendingSubagentNotifications.push(notification)
+    },
+  }
+
+  const agentTaskDispatch = createAgentTaskDispatch(dispatchArgs)
+
+  const agentTaskTool = createAgentTaskTool({
+    cwd,
+    dispatch: agentTaskDispatch,
+  })
+  tools.addTools([agentTaskTool])
+  tools.registerResidentCapabilities([{
+    id: 'agent_task',
+    name: 'agent_task',
+    source: 'builtin' as const,
+    kind: 'native' as const,
+    searchHints: ['agent', 'subagent', 'task', 'delegate', 'dispatch', 'parallel'],
+    deferPolicy: 'resident' as const,
+    isEnabled: true,
+    priority: 100,
+    inputSchema: agentTaskTool.inputSchema,
+    description: agentTaskTool.description,
+    schema: agentTaskTool.schema,
+    run: agentTaskTool.run as (input: unknown, context: ToolContext) => Promise<ToolResult>,
+    mutates: true,
+    roles: ['orchestrator'],
+  }])
+
   let sessionMessages: ChatMessage[] = []
   const contentReplacementState = createContentReplacementState()
 
@@ -122,12 +164,14 @@ async function main(): Promise<void> {
   try {
     if (isInteractiveTerminal) {
       let sessionId = crypto.randomUUID().slice(0, 8)
+      dispatchArgs.sessionId = sessionId
       let resolvedResumeTarget = resumeTarget
 
       if (forkTarget) {
         const forkResult = await forkSession(cwd, forkTarget)
         if (forkResult) {
           sessionId = forkResult.sessionId
+          dispatchArgs.sessionId = sessionId
           resolvedResumeTarget = forkResult.sessionId
         } else {
           console.error(`Session ${forkTarget} not found or empty.`)
@@ -153,7 +197,7 @@ async function main(): Promise<void> {
           compactLogicalParentUuid: null,
           latestMetadata: {},
         },
-        pendingSubagentNotifications: [],
+        pendingSubagentNotifications,
       })
       return
     }
