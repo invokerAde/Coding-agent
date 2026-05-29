@@ -26,7 +26,9 @@ import {
   lastUnclosedDagEntry,
 } from '../src/subagents/store.js'
 import { createSubagentRuntime } from '../src/subagents/runtime.js'
+import { createAgentTaskDispatch } from '../src/subagents/dispatch.js'
 import { BackgroundRegistry } from '../src/subagents/background-registry.js'
+import { recoverSubagentsForSession } from '../src/session.js'
 import type { ModelAdapter } from '../src/types.js'
 
 const TEST_DIR = path.join(MINI_CODE_DIR, '_subagent_test_')
@@ -731,5 +733,331 @@ describe('DAG Side-Chain Entries', () => {
 
     const unclosed = await lastUnclosedDagEntry(TEST_DIR, TEST_SESSION, agentId)
     assert.equal(unclosed, null)
+  })
+})
+
+// ── 11. Parent Abort Integration ──
+
+describe('Parent Abort Integration', () => {
+  it('subagent returns interrupted when parent signal is pre-aborted', async () => {
+    const registry = new ToolRegistry([])
+    const mockModel: ModelAdapter = {
+      async next(_messages) {
+        return {
+          type: 'assistant',
+          content: 'Scope: test done\n\nDone.',
+          kind: 'final' as const,
+        }
+      },
+    }
+
+    const ac = new AbortController()
+    ac.abort()
+
+    const result = await createSubagentRuntime({
+      subagentType: 'implementation',
+      permissionMode: 'acceptEdits',
+      model: 'test-model',
+      prompt: 'Test abort.',
+      description: 'abort-test',
+      runInBackground: false,
+      parentSessionId: TEST_SESSION,
+      cwd: TEST_DIR,
+      modelAdapter: mockModel,
+      tools: registry,
+      parentAbortSignal: ac.signal,
+    })
+
+    assert.equal(result.taskNotification.status, 'interrupted')
+    assert.ok(result.taskNotification.summary.includes('interrupted'))
+  })
+
+  it('subagent completes normally without parent abort signal', async () => {
+    const registry = new ToolRegistry([])
+    const mockModel: ModelAdapter = {
+      async next(_messages) {
+        return {
+          type: 'assistant',
+          content: 'Scope: normal completion\n\nTask done.',
+          kind: 'final' as const,
+        }
+      },
+    }
+
+    const result = await createSubagentRuntime({
+      subagentType: 'implementation',
+      permissionMode: 'acceptEdits',
+      model: 'test-model',
+      prompt: 'Normal task.',
+      description: 'no-abort',
+      runInBackground: false,
+      parentSessionId: TEST_SESSION,
+      cwd: TEST_DIR,
+      modelAdapter: mockModel,
+      tools: registry,
+    })
+
+    assert.equal(result.taskNotification.status, 'completed')
+  })
+})
+
+// ── 12. Dispatch Wiring ──
+
+describe('Dispatch Wiring', () => {
+  it('passes parentAbortSignal from getParentAbortSignal to subagent runtime', async () => {
+    const registry = new ToolRegistry([])
+    const mockModel: ModelAdapter = {
+      async next(_messages) {
+        return {
+          type: 'assistant',
+          content: 'Scope: done\n\nDone.',
+          kind: 'final' as const,
+        }
+      },
+    }
+
+    const ac = new AbortController()
+    ac.abort()
+
+    const dispatch = createAgentTaskDispatch({
+      cwd: TEST_DIR,
+      modelAdapter: mockModel,
+      tools: registry,
+      sessionId: TEST_SESSION,
+      getParentAbortSignal: () => ac.signal,
+    })
+
+    const result = await dispatch(
+      {
+        description: 'Abort test via dispatch',
+        prompt: 'Test dispatch abort.',
+        subagent_type: 'fork',
+        run_in_background: false,
+      },
+      { cwd: TEST_DIR } as import('../src/tool.js').ToolContext,
+    )
+
+    assert.equal(result.ok, false)
+    assert.ok(result.output.includes('interrupted'))
+  })
+
+  it('dispatch works normally without getParentAbortSignal', async () => {
+    const registry = new ToolRegistry([])
+    const mockModel: ModelAdapter = {
+      async next(_messages) {
+        return {
+          type: 'assistant',
+          content: 'Scope: normal dispatch\n\nDone.',
+          kind: 'final' as const,
+        }
+      },
+    }
+
+    const dispatch = createAgentTaskDispatch({
+      cwd: TEST_DIR,
+      modelAdapter: mockModel,
+      tools: registry,
+      sessionId: TEST_SESSION,
+    })
+
+    const result = await dispatch(
+      {
+        description: 'Normal dispatch test',
+        prompt: 'Test dispatch.',
+        subagent_type: 'fork',
+        run_in_background: false,
+      },
+      { cwd: TEST_DIR } as import('../src/tool.js').ToolContext,
+    )
+
+    assert.equal(result.ok, true)
+    assert.ok(result.output.includes('completed'))
+  })
+})
+
+// ── 13. Real-time DAG Writing ──
+
+describe('Real-time DAG Writing', () => {
+  it('writes tool_call and tool_result DAG entries with correct parentUuid chain', async () => {
+    const registry = new ToolRegistry([], {}, undefined)
+    registry.addTools([{
+      name: 'mock_read',
+      description: 'Read a mock file',
+      inputSchema: { type: 'object', properties: { path: { type: 'string' } } },
+      schema: z.object({ path: z.string() }),
+      async run(input) {
+        return { ok: true, output: `Content of ${(input as { path: string }).path}` }
+      },
+    }])
+
+    let callCount = 0
+    const mockModel: ModelAdapter = {
+      async next(_messages) {
+        callCount++
+        if (callCount === 1) {
+          return {
+            type: 'tool_calls',
+            calls: [{ id: 'toolu_dag1', toolName: 'mock_read', input: { path: '/test.txt' } }],
+          }
+        }
+        return {
+          type: 'assistant',
+          content: 'Scope: dag test done\n\nCompleted.',
+          kind: 'final' as const,
+        }
+      },
+    }
+
+    const result = await createSubagentRuntime({
+      subagentType: 'implementation',
+      permissionMode: 'acceptEdits',
+      model: 'test-model',
+      prompt: 'DAG writing test.',
+      description: 'dag-write-test',
+      runInBackground: false,
+      parentSessionId: TEST_SESSION,
+      cwd: TEST_DIR,
+      modelAdapter: mockModel,
+      tools: registry,
+    })
+
+    assert.equal(result.taskNotification.status, 'completed')
+
+    const { entries, lastEntry } = await readDagEntries(TEST_DIR, TEST_SESSION, result.agentId)
+    assert.ok(entries.length >= 2, `Expected at least 2 DAG entries, got ${entries.length}`)
+
+    const toolCallEntry = entries.find(e => e.role === 'tool_call')
+    const toolResultEntry = entries.find(e => e.role === 'tool_result')
+
+    assert.ok(toolCallEntry, 'Expected a tool_call DAG entry')
+    assert.ok(toolResultEntry, 'Expected a tool_result DAG entry')
+    assert.equal(toolCallEntry!.toolUseId, 'toolu_dag1')
+    assert.equal(toolResultEntry!.toolUseId, 'toolu_dag1')
+    assert.equal(toolResultEntry!.parentUuid, toolCallEntry!.uuid)
+  })
+})
+
+// ── 14. DAG Healing ──
+
+describe('DAG Healing', () => {
+  it('recoverSubagentsForSession appends healing DAG entry for unclosed tool_call', async () => {
+    const agentId = 'agent-heal01'
+
+    // Write agent record as running
+    await writeAgentRecord(TEST_DIR, TEST_SESSION, {
+      agentId,
+      sessionId: TEST_SESSION,
+      subagentType: 'implementation',
+      status: 'running',
+      permissionMode: 'acceptEdits',
+      model: 'test-model',
+      runInBackground: false,
+      createdAt: Date.now(),
+    })
+
+    // Write an unclosed tool_call DAG entry
+    await appendDagEntry(TEST_DIR, TEST_SESSION, agentId, {
+      uuid: 'heal-uuid-1',
+      parentUuid: null,
+      turnId: 'heal-turn-1',
+      role: 'tool_call',
+      toolUseId: 'toolu_heal_001',
+      toolName: 'write_file',
+      input: { path: '/test.txt', content: 'hello' },
+      timestamp: new Date().toISOString(),
+    })
+
+    // Run recovery
+    const notifications = await recoverSubagentsForSession(TEST_DIR, TEST_SESSION)
+
+    // Should have one interrupted notification
+    const agentNotif = notifications.find(n => n.agentId === agentId)
+    assert.ok(agentNotif, 'Expected a recovery notification for the agent')
+    assert.equal(agentNotif!.status, 'interrupted')
+
+    // Check that DAG healing entry was appended
+    const { entries } = await readDagEntries(TEST_DIR, TEST_SESSION, agentId)
+    const toolResultEntries = entries.filter(e => e.role === 'tool_result')
+    assert.ok(toolResultEntries.length >= 1, 'Expected a healing tool_result DAG entry')
+
+    const healingEntry = toolResultEntries[0]!
+    assert.equal(healingEntry.parentUuid, 'heal-uuid-1')
+    assert.equal(healingEntry.toolUseId, 'toolu_heal_001')
+    assert.equal(healingEntry.toolName, 'write_file')
+    assert.equal(healingEntry.isError, true)
+    assert.ok(healingEntry.content!.includes('system crash'))
+  })
+
+  it('recoverSubagentsForSession skips completed agents', async () => {
+    const agentId = 'agent-heal02'
+
+    await writeAgentRecord(TEST_DIR, TEST_SESSION, {
+      agentId,
+      sessionId: TEST_SESSION,
+      subagentType: 'fork',
+      status: 'completed',
+      permissionMode: 'readOnly',
+      model: 'test-model',
+      runInBackground: false,
+      createdAt: Date.now(),
+    })
+
+    const notifications = await recoverSubagentsForSession(TEST_DIR, TEST_SESSION)
+    const agentNotif = notifications.find(n => n.agentId === agentId)
+
+    // Completed agents without a notification written as status won't appear
+    // (they need a status meta entry with a notification payload)
+    assert.equal(agentNotif, undefined)
+  })
+})
+
+// ── 15. Legacy ChatMessage Fallback ──
+
+describe('Legacy ChatMessage Fallback', () => {
+  it('hasUnclosedToolCall detects unclosed tool_call in legacy message log', async () => {
+    const agentId = 'agent-legacy01'
+
+    await appendAgentLogEntry(TEST_DIR, TEST_SESSION, agentId, {
+      timestamp: '2025-01-01T00:00:00.000Z',
+      type: 'message',
+      message: {
+        role: 'assistant_tool_call',
+        toolUseId: 'toolu_legacy_001',
+        toolName: 'grep_files',
+        input: { pattern: 'test' },
+      },
+    })
+
+    const unclosed = await hasUnclosedToolCall(TEST_DIR, TEST_SESSION, agentId)
+    assert.equal(unclosed, true)
+  })
+
+  it('hasUnclosedToolCall returns false for closed legacy sequence', async () => {
+    const agentId = 'agent-legacy02'
+
+    await appendAgentLogEntry(TEST_DIR, TEST_SESSION, agentId, {
+      timestamp: '2025-01-01T00:00:00.000Z',
+      type: 'message',
+      message: {
+        role: 'assistant_tool_call',
+        toolUseId: 'toolu_legacy_002',
+        toolName: 'read_file',
+        input: { file: 'test.txt' },
+      },
+    })
+    await appendAgentLogEntry(TEST_DIR, TEST_SESSION, agentId, {
+      timestamp: '2025-01-01T00:00:01.000Z',
+      type: 'message',
+      message: {
+        role: 'tool_result',
+        toolUseId: 'toolu_legacy_002',
+        toolName: 'read_file',
+        content: 'file contents',
+        isError: false,
+      },
+    })
+
+    const unclosed = await hasUnclosedToolCall(TEST_DIR, TEST_SESSION, agentId)
+    assert.equal(unclosed, false)
   })
 })

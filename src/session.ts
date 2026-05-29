@@ -28,7 +28,7 @@ import type {
 } from './types.js'
 export type { SessionMeta }
 import type { AutoCompactPipelineResult } from './compact/auto-compact-pipeline.js'
-import { scanAgentLogs, readAgentLog, appendAgentMessages, writeAgentStatus, lastUnclosedDagEntry } from './subagents/store.js'
+import { scanAgentLogs, readAgentLog, appendAgentMessages, writeAgentStatus, lastUnclosedDagEntry, appendDagEntry } from './subagents/store.js'
 
 // ── DAG Session Persistence Utilities ──
 
@@ -1459,7 +1459,21 @@ export async function recoverSubagentsForSession(
     const unclosedDag = await lastUnclosedDagEntry(cwd, sessionId, scan.agentId)
 
     if (unclosedDag) {
-      // DAG-level chain healing: append mock error tool_result with proper parentUuid linkage
+      // DAG-level chain healing: append mock error tool_result as DAG entry
+      const healingUuid = randomUUID()
+      await appendDagEntry(cwd, sessionId, scan.agentId, {
+        uuid: healingUuid,
+        parentUuid: unclosedDag.uuid,
+        turnId: unclosedDag.turnId,
+        role: 'tool_result',
+        toolUseId: unclosedDag.toolUseId,
+        toolName: unclosedDag.toolName,
+        content: 'Task was interrupted due to system crash. Please retry.',
+        isError: true,
+        timestamp: new Date().toISOString(),
+      })
+
+      // Also append as ChatMessage for backward-compatible transcript reading
       const healingMessage = {
         role: 'tool_result' as const,
         toolUseId: unclosedDag.toolUseId,

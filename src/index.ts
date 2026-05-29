@@ -99,6 +99,9 @@ async function main(): Promise<void> {
   // Wire agent_task dispatch
   const pendingSubagentNotifications: RecoveredSubagentNotification[] = []
 
+  // Mutable reference for turn-level abort cascade to subagents
+  let currentTurnAbortController: AbortController | null = null
+
   const dispatchArgs = {
     cwd,
     modelAdapter: model,
@@ -108,6 +111,7 @@ async function main(): Promise<void> {
     onBackgroundComplete(notification: RecoveredSubagentNotification) {
       pendingSubagentNotifications.push(notification)
     },
+    getParentAbortSignal: () => currentTurnAbortController?.signal,
   }
 
   const agentTaskDispatch = createAgentTaskDispatch(dispatchArgs)
@@ -198,6 +202,9 @@ async function main(): Promise<void> {
           latestMetadata: {},
         },
         pendingSubagentNotifications,
+        setTurnAbortController: (controller) => {
+          currentTurnAbortController = controller
+        },
       })
       return
     }

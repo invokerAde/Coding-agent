@@ -89,6 +89,8 @@ type TtyAppArgs = {
   circuitBreaker: CircuitBreakerStore
   dagState: DagSessionState
   pendingSubagentNotifications: RecoveredSubagentNotification[]
+  /** Set the current turn's AbortController for abort cascade to subagents. */
+  setTurnAbortController?: (controller: AbortController | null) => void
 }
 
 type PendingApproval = {
@@ -1245,6 +1247,11 @@ async function handleInput(
   const aggregatedEditByEntryId = new Map<number, AggregatedEditProgress>()
 
   args.permissions.beginTurn()
+
+  // Create turn-level AbortController for abort cascade to subagents
+  const turnAbortController = new AbortController()
+  args.setTurnAbortController?.(turnAbortController)
+
   try {
     const deps = await refreshCompilerDeps(args)
 
@@ -1536,6 +1543,9 @@ async function handleInput(
   } finally {
     args.permissions.endTurn()
     state.isBusy = false
+    // Abort current turn's controller to cascade to any running subagents
+    turnAbortController.abort()
+    args.setTurnAbortController?.(null)
   }
 
   finalizeDanglingRunningTools(state)

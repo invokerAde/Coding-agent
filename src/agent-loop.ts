@@ -113,6 +113,7 @@ export async function runAgentTurn(args: {
   onCompiledRuntime?: (runtime: import('./types.js').CompiledContextRuntime) => void | Promise<void>
   contentReplacementState?: ContentReplacementState
   abortSignal?: AbortSignal
+  onTurnPlanEntry?: (entry: TurnEntryPlan, context: { turnId: string }) => void | Promise<void>
 }): Promise<{
     sessionMessages: ChatMessage[]
     runtime: CompiledContextRuntime
@@ -132,6 +133,18 @@ export async function runAgentTurn(args: {
   const contentReplacementState =
     args.contentReplacementState ?? createContentReplacementState()
   const turnId = generateTurnId()
+
+  if (args.onTurnPlanEntry) {
+    const onEntry = args.onTurnPlanEntry
+    const _push = turnPlan.push.bind(turnPlan)
+    turnPlan.push = function (...items: TurnEntryPlan[]): number {
+      const result = _push(...items)
+      for (const item of items) {
+        void onEntry(item, { turnId })
+      }
+      return result
+    }
+  }
 
   const pushContinuationPrompt = (content: string) => {
     const msg: ChatMessage = { role: 'user', content }

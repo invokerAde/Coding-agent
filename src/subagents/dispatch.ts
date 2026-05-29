@@ -19,6 +19,8 @@ export interface AgentTaskDispatchArgs {
     summary: string
     result: string
   }) => void
+  /** Returns the current turn's parent AbortSignal for abort cascade. */
+  getParentAbortSignal?: () => AbortSignal | undefined
 }
 
 interface AgentTaskRawInput {
@@ -47,6 +49,7 @@ export function createAgentTaskDispatch(args: AgentTaskDispatchArgs) {
       const agentId = generateAgentId()
 
       // Fire-and-forget: start execution, notify on completion
+      const parentAbortSignal = args.getParentAbortSignal?.()
       createSubagentRuntime({
         subagentType,
         permissionMode,
@@ -60,6 +63,7 @@ export function createAgentTaskDispatch(args: AgentTaskDispatchArgs) {
         tools: args.tools,
         permissions: args.permissions,
         agentId,
+        parentAbortSignal,
       })
         .then((result) => {
           if (result.taskNotification.status === 'running') return
@@ -85,6 +89,7 @@ export function createAgentTaskDispatch(args: AgentTaskDispatchArgs) {
     }
 
     // Sync execution
+    const parentAbortSignal = args.getParentAbortSignal?.()
     const result = await createSubagentRuntime({
       subagentType,
       permissionMode,
@@ -97,6 +102,7 @@ export function createAgentTaskDispatch(args: AgentTaskDispatchArgs) {
       modelAdapter: args.modelAdapter,
       tools: args.tools,
       permissions: args.permissions,
+      parentAbortSignal,
     })
 
     return {

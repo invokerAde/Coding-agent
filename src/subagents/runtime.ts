@@ -1,4 +1,5 @@
-import type { ModelAdapter, ChatMessage } from '../types.js'
+import { randomUUID } from 'node:crypto'
+import type { ModelAdapter, ChatMessage, TurnEntryPlan } from '../types.js'
 import type { ToolRegistry } from '../tool.js'
 import type { PermissionManager } from '../permissions.js'
 import { CircuitBreakerStore } from '../compact/auto-compact-pipeline.js'
@@ -8,7 +9,7 @@ import { forkSession, loadSession } from '../session.js'
 import type { SubagentType, TaskNotification, SubagentRecord } from './types.js'
 import { generateAgentId } from './types.js'
 import { getBoilerplateForType } from './boilerplate.js'
-import { appendAgentMessages, writeAgentStatus, writeAgentRecord } from './store.js'
+import { appendAgentMessages, writeAgentStatus, writeAgentRecord, appendDagEntry } from './store.js'
 import { backgroundRegistry } from './background-registry.js'
 
 const MAX_SUBAGENT_STEPS = 30
@@ -60,6 +61,10 @@ export async function createSubagentRuntime(
       args.parentAbortSignal.addEventListener('abort', () => controller.abort(), { once: true })
     }
   }
+
+  // DAG side-chain state: track tool_call → tool_result linkage
+  let dagTip: string | null = null
+  const toolUseIdToUuid = new Map<string, string>()
 
   const record: SubagentRecord = {
     agentId,
@@ -178,6 +183,44 @@ export async function createSubagentRuntime(
       onProgressMessage: noop,
       onContextStats: noop,
       onCompiledRuntime: noop,
+      async onTurnPlanEntry(entry, { turnId }) {
+        if (entry.kind === 'tool_call') {
+          const tcMsg = entry.message as { toolUseId?: string; toolName?: string; input?: unknown }
+          if (tcMsg.toolUseId && tcMsg.toolName) {
+            const uuid = randomUUID()
+            toolUseIdToUuid.set(tcMsg.toolUseId, uuid)
+            await appendDagEntry(args.cwd, args.parentSessionId, agentId, {
+              uuid,
+              parentUuid: dagTip,
+              turnId,
+              role: 'tool_call',
+              toolUseId: tcMsg.toolUseId,
+              toolName: tcMsg.toolName,
+              input: tcMsg.input,
+              timestamp: new Date().toISOString(),
+            })
+            dagTip = uuid
+          }
+        } else if (entry.kind === 'tool_result') {
+          const trMsg = entry.message as { toolUseId?: string; toolName?: string; content?: string; isError?: boolean }
+          if (trMsg.toolUseId) {
+            const parentUuid = toolUseIdToUuid.get(trMsg.toolUseId) ?? dagTip
+            const uuid = randomUUID()
+            await appendDagEntry(args.cwd, args.parentSessionId, agentId, {
+              uuid,
+              parentUuid,
+              turnId,
+              role: 'tool_result',
+              toolUseId: trMsg.toolUseId,
+              toolName: trMsg.toolName ?? 'unknown',
+              content: trMsg.content,
+              isError: trMsg.isError,
+              timestamp: new Date().toISOString(),
+            })
+            dagTip = uuid
+          }
+        }
+      },
     })
 
     // 8. Extract result from final assistant message
