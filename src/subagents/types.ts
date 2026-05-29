@@ -20,6 +20,20 @@ export interface TaskNotification {
   result: string
 }
 
+/** DAG-level side-chain entry for crash recovery with proper parentUuid linkage. */
+export interface DagSideChainEntry {
+  uuid: string
+  parentUuid: string | null
+  turnId: string
+  role: 'tool_call' | 'tool_result'
+  toolUseId: string
+  toolName: string
+  input?: unknown
+  content?: string
+  isError?: boolean
+  timestamp: string
+}
+
 export interface SubagentRecord {
   agentId: string
   sessionId: string
