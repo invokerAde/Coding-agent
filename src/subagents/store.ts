@@ -1,6 +1,7 @@
-import { mkdir, appendFile, readFile } from 'node:fs/promises'
+import { mkdir, appendFile, readFile, readdir } from 'node:fs/promises'
 import path from 'node:path'
 import { MINI_CODE_DIR } from '../config.js'
+import { isEnoentError } from '../utils/errors.js'
 import type { ChatMessage } from '../types.js'
 import type { SubagentStatus, TaskNotification, SubagentRecord } from './types.js'
 
@@ -104,8 +105,11 @@ export async function readAgentLog(
   let rawText: string
   try {
     rawText = await readFile(filePath, 'utf8')
-  } catch {
-    return { record: null, messages: [], lastNotification: null, lastMessageEntry: null }
+  } catch (error) {
+    if (isEnoentError(error)) {
+      return { record: null, messages: [], lastNotification: null, lastMessageEntry: null }
+    }
+    throw error
   }
 
   const lines = rawText.split('\n').filter(l => l.trim().length > 0)
@@ -159,15 +163,15 @@ export async function scanAgentLogs(
   cwd: string,
   sessionId: string,
 ): Promise<ScanResult[]> {
-  const { readdir } = await import('node:fs/promises')
   const dir = path.join(subagentsDir(cwd), sessionId)
   let entries: { name: string }[]
   try {
     entries = (await readdir(dir, { withFileTypes: true }))
       .filter(d => d.isFile() && d.name.startsWith('agent-') && d.name.endsWith('.jsonl'))
       .map(d => ({ name: d.name }))
-  } catch {
-    return []
+  } catch (error) {
+    if (isEnoentError(error)) return []
+    throw error
   }
 
   const results: ScanResult[] = []
