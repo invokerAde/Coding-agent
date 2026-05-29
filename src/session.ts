@@ -28,6 +28,7 @@ import type {
 } from './types.js'
 export type { SessionMeta }
 import type { AutoCompactPipelineResult } from './compact/auto-compact-pipeline.js'
+import { scanAgentLogs, readAgentLog, appendAgentMessages, writeAgentStatus } from './subagents/store.js'
 
 // ── DAG Session Persistence Utilities ──
 
@@ -1412,6 +1413,93 @@ export async function loadTranscript(
   } catch {
     return null
   }
+}
+
+// ── Subagent Recovery ──
+
+export interface RecoveredSubagentNotification {
+  agentId: string
+  status: 'completed' | 'failed' | 'interrupted'
+  summary: string
+  result: string
+}
+
+/**
+ * Scan subagent side-chain logs for a session and return any pending
+ * notifications that should be injected into the parent context.
+ *
+ * - completed/failed agents: return their task notifications
+ * - running/interrupted agents with unclosed tool calls: perform chain healing,
+ *   mark as interrupted, and return an interrupted notification
+ */
+export async function recoverSubagentsForSession(
+  cwd: string,
+  sessionId: string,
+): Promise<RecoveredSubagentNotification[]> {
+  const scans = await scanAgentLogs(cwd, sessionId)
+  const notifications: RecoveredSubagentNotification[] = []
+
+  for (const scan of scans) {
+    if (scan.status === 'completed' || scan.status === 'failed') {
+      if (scan.notification) {
+        notifications.push({
+          agentId: scan.agentId,
+          status: scan.status,
+          summary: scan.notification.summary,
+          result: scan.notification.result,
+        })
+      }
+      continue
+    }
+
+    // running or interrupted — check for unclosed tool calls
+    if (scan.hasUnclosedToolCall) {
+      // Chain healing: append mock error tool_result
+      const log = await readAgentLog(cwd, sessionId, scan.agentId)
+      if (log.lastMessageEntry?.message?.role === 'assistant_tool_call') {
+        const toolCall = log.lastMessageEntry.message
+        const healingMessage = {
+          role: 'tool_result' as const,
+          toolUseId: toolCall.toolUseId,
+          toolName: toolCall.toolName,
+          content: 'Task was interrupted due to system crash. Please retry.',
+          isError: true,
+        }
+        await appendAgentMessages(cwd, sessionId, scan.agentId, [healingMessage])
+      }
+
+      await writeAgentStatus(cwd, sessionId, scan.agentId, 'interrupted', {
+        taskId: scan.agentId,
+        status: 'interrupted',
+        summary: 'Subagent was interrupted by system shutdown.',
+        result: 'The subagent was interrupted mid-execution and could not complete.',
+      })
+
+      notifications.push({
+        agentId: scan.agentId,
+        status: 'interrupted',
+        summary: 'Subagent was interrupted by system shutdown.',
+        result: 'The subagent was interrupted mid-execution and could not complete.',
+      })
+    } else if (scan.status === 'running') {
+      // running but no unclosed tool call — mark as interrupted
+      await writeAgentStatus(cwd, sessionId, scan.agentId, 'interrupted', {
+        taskId: scan.agentId,
+        status: 'interrupted',
+        summary: 'Subagent was running when session ended.',
+        result: 'No partial results available.',
+      })
+
+      notifications.push({
+        agentId: scan.agentId,
+        status: 'interrupted',
+        summary: 'Subagent was running when session ended.',
+        result: 'No partial results available.',
+      })
+    }
+  }
+
+  return notifications
 }
 
 export { hasLegacyEvents }
