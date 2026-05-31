@@ -33,6 +33,8 @@ export interface CreateSubagentRuntimeArgs {
   agentId?: string
   /** Linked to parent's abort — aborts subagent when parent is aborted. */
   parentAbortSignal?: AbortSignal
+  /** Task-level abort controller injected by scheduler — survives parent turn abort. */
+  taskAbortController?: AbortController
 }
 
 export interface SubagentRunResult {
@@ -54,8 +56,8 @@ export async function createSubagentRuntime(
   const agentId = args.agentId ?? generateAgentId()
   const createdAt = Date.now()
 
-  // Create internal AbortController, linked to parent signal
-  const controller = new AbortController()
+  // Use task-level controller if provided, otherwise create internal one
+  const controller = args.taskAbortController ?? new AbortController()
   if (args.parentAbortSignal) {
     if (args.parentAbortSignal.aborted) {
       controller.abort()

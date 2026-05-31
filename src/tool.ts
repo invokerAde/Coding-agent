@@ -431,6 +431,19 @@ export class ToolRegistry {
       }
     }
 
+    // Resident capability with executable run() — execute directly
+    const residentCap = this.capabilities.find(c => c.id === toolName)
+    if (residentCap?.run && residentCap.deferPolicy === 'resident') {
+      if (residentCap.schema) {
+        const parsed = residentCap.schema.safeParse(input)
+        if (!parsed.success) {
+          return { ok: false, output: parsed.error.message }
+        }
+        return residentCap.run(parsed.data, context)
+      }
+      return residentCap.run(input, context)
+    }
+
     const tool = this.find(toolName)
     if (!tool) {
       return { ok: false, output: `Unknown tool: ${toolName}` }

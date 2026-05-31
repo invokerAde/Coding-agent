@@ -219,4 +219,184 @@ describe('Dependency Resolution', () => {
     assert.equal(child!.status, 'ready')
     assert.equal(child!.blockedBy.length, 0)
   })
+
+  it('blockDependents blocks pending tasks too, not just ready', async () => {
+    const { blockDependents } = await import('../../src/tasks/store.js')
+
+    await writeTask(sessionId, {
+      id: 'failed-parent',
+      subject: 'Failed parent',
+      description: 'Will fail',
+      status: 'failed' as const,
+      blockedBy: [],
+      dependents: [],
+      subagentType: 'implementation' as const,
+      permissionMode: 'acceptEdits' as const,
+      environmentStrategy: 'ISOLATED' as const,
+      baseRef: 'HEAD',
+      attempts: 1,
+      maxAttempts: 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    })
+
+    await writeTask(sessionId, {
+      id: 'pending-dep',
+      subject: 'Pending dependent',
+      description: 'Should be blocked',
+      status: 'pending' as const,
+      blockedBy: ['failed-parent'],
+      dependents: [],
+      subagentType: 'verification' as const,
+      permissionMode: 'readOnly' as const,
+      environmentStrategy: 'SHARED' as const,
+      baseRef: 'HEAD',
+      attempts: 0,
+      maxAttempts: 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    })
+
+    await blockDependents(sessionId, 'failed-parent')
+
+    const blocked = await readTask(sessionId, 'pending-dep')
+    assert.equal(blocked!.status, 'blocked')
+  })
+})
+
+describe('Dependents Index', () => {
+  const sessionId = 'test-dep-index'
+
+  before(() => {
+    setStoreBaseDir(TEST_DIR)
+  })
+
+  after(() => {
+    resetStoreBaseDir()
+  })
+
+  it('rebuilds dependents from blockedBy', async () => {
+    const { rebuildDependents } = await import('../../src/tasks/store.js')
+
+    await writeTask(sessionId, {
+      id: 'base',
+      subject: 'Base',
+      description: 'Base task',
+      status: 'pending' as const,
+      blockedBy: [],
+      dependents: [],
+      subagentType: 'implementation' as const,
+      permissionMode: 'acceptEdits' as const,
+      environmentStrategy: 'ISOLATED' as const,
+      baseRef: 'HEAD',
+      attempts: 0,
+      maxAttempts: 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    })
+
+    await writeTask(sessionId, {
+      id: 'dep-a',
+      subject: 'Dep A',
+      description: 'Depends on base',
+      status: 'pending' as const,
+      blockedBy: ['base'],
+      dependents: [],
+      subagentType: 'verification' as const,
+      permissionMode: 'readOnly' as const,
+      environmentStrategy: 'SHARED' as const,
+      baseRef: 'HEAD',
+      attempts: 0,
+      maxAttempts: 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    })
+
+    await writeTask(sessionId, {
+      id: 'dep-b',
+      subject: 'Dep B',
+      description: 'Also depends on base',
+      status: 'pending' as const,
+      blockedBy: ['base'],
+      dependents: [],
+      subagentType: 'verification' as const,
+      permissionMode: 'readOnly' as const,
+      environmentStrategy: 'SHARED' as const,
+      baseRef: 'HEAD',
+      attempts: 0,
+      maxAttempts: 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    })
+
+    await rebuildDependents(sessionId)
+
+    const base = await readTask(sessionId, 'base')
+    assert.ok(base!.dependents.includes('dep-a'))
+    assert.ok(base!.dependents.includes('dep-b'))
+    assert.equal(base!.dependents.length, 2)
+  })
+})
+
+describe('Recovery with active agent IDs', () => {
+  const sessionId = 'test-recovery-ids'
+
+  before(() => {
+    setStoreBaseDir(TEST_DIR)
+  })
+
+  after(() => {
+    resetStoreBaseDir()
+  })
+
+  it('skips tasks whose agentId is still active', async () => {
+    const { recoverInterruptedTasks } = await import('../../src/tasks/store.js')
+
+    await writeTask(sessionId, {
+      id: 'still-running',
+      subject: 'Still running',
+      description: 'Has active agent',
+      status: 'in_progress' as const,
+      blockedBy: [],
+      dependents: [],
+      agentId: 'agent-abc12345',
+      subagentType: 'implementation' as const,
+      permissionMode: 'acceptEdits' as const,
+      environmentStrategy: 'ISOLATED' as const,
+      baseRef: 'HEAD',
+      attempts: 0,
+      maxAttempts: 2,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    })
+
+    await writeTask(sessionId, {
+      id: 'orphaned',
+      subject: 'Orphaned task',
+      description: 'No active agent',
+      status: 'in_progress' as const,
+      blockedBy: [],
+      dependents: [],
+      agentId: 'agent-dead9999',
+      subagentType: 'implementation' as const,
+      permissionMode: 'acceptEdits' as const,
+      environmentStrategy: 'SHARED' as const,
+      baseRef: 'HEAD',
+      attempts: 0,
+      maxAttempts: 2,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    })
+
+    const activeIds = new Set(['agent-abc12345'])
+    const interrupted = await recoverInterruptedTasks(sessionId, { activeAgentIds: activeIds })
+
+    // Only orphaned should be interrupted
+    assert.equal(interrupted.length, 1)
+    assert.equal(interrupted[0].id, 'orphaned')
+
+    // Still-running should remain in_progress
+    const running = await readTask(sessionId, 'still-running')
+    assert.equal(running!.status, 'in_progress')
+  })
 })

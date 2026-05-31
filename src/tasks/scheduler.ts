@@ -1,5 +1,6 @@
 // src/tasks/scheduler.ts
 import { createSubagentRuntime, type CreateSubagentRuntimeArgs, type SubagentRunResult } from '../subagents/runtime.js'
+import { generateAgentId } from '../subagents/types.js'
 import { backgroundRegistry } from '../subagents/background-registry.js'
 import type { TaskNode } from './types.js'
 import { MAX_CONCURRENT } from './types.js'
@@ -61,11 +62,30 @@ async function dispatchIsolatedTask(
   task: TaskNode,
   ctx: SchedulerContext,
 ): Promise<void> {
-  await updateTask(ctx.sessionId, task.id, { status: 'in_progress' })
+  const agentId = generateAgentId()
+  const taskAbortController = new AbortController()
+
+  // Mark in_progress with agentId and register in background registry
+  await updateTask(ctx.sessionId, task.id, {
+    status: 'in_progress',
+    agentId,
+  })
   await appendTaskEvent(ctx.sessionId, {
     timestamp: new Date().toISOString(),
     type: 'task_started',
     taskId: task.id,
+    payload: { agentId },
+  })
+
+  backgroundRegistry.register({
+    agentId,
+    sessionId: ctx.sessionId,
+    description: task.subject,
+    subagentType: task.subagentType,
+    permissionMode: task.permissionMode,
+    status: 'running',
+    startedAt: Date.now(),
+    abortController: taskAbortController,
   })
 
   let worktreePath: string
@@ -102,8 +122,6 @@ async function dispatchIsolatedTask(
     return
   }
 
-  const taskAbortController = new AbortController()
-
   const runtimeArgs: CreateSubagentRuntimeArgs = {
     subagentType: task.subagentType,
     permissionMode: task.permissionMode,
@@ -117,15 +135,12 @@ async function dispatchIsolatedTask(
     modelAdapter: ctx.modelAdapter,
     tools: ctx.tools,
     permissions: ctx.permissions,
+    agentId,
+    taskAbortController,
   }
 
   try {
     const result = await createSubagentRuntime(runtimeArgs)
-
-    const bgTask = backgroundRegistry.get(result.agentId)
-    if (bgTask) {
-      bgTask.abortController = taskAbortController
-    }
 
     const finalStatus = result.taskNotification.status
 
@@ -166,11 +181,30 @@ async function dispatchSharedTask(
   task: TaskNode,
   ctx: SchedulerContext,
 ): Promise<void> {
-  await updateTask(ctx.sessionId, task.id, { status: 'in_progress' })
+  const agentId = generateAgentId()
+  const taskAbortController = new AbortController()
+
+  // Mark in_progress with agentId and register in background registry
+  await updateTask(ctx.sessionId, task.id, {
+    status: 'in_progress',
+    agentId,
+  })
   await appendTaskEvent(ctx.sessionId, {
     timestamp: new Date().toISOString(),
     type: 'task_started',
     taskId: task.id,
+    payload: { agentId },
+  })
+
+  backgroundRegistry.register({
+    agentId,
+    sessionId: ctx.sessionId,
+    description: task.subject,
+    subagentType: task.subagentType,
+    permissionMode: task.permissionMode,
+    status: 'running',
+    startedAt: Date.now(),
+    abortController: taskAbortController,
   })
 
   const runtimeArgs: CreateSubagentRuntimeArgs = {
@@ -185,6 +219,8 @@ async function dispatchSharedTask(
     modelAdapter: ctx.modelAdapter,
     tools: ctx.tools,
     permissions: ctx.permissions,
+    agentId,
+    taskAbortController,
   }
 
   try {

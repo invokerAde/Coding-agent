@@ -61,6 +61,15 @@ function createTaskCreateBatchTool(
       const existingTasks = await listTasks(sessionId)
       const existingMap = new Map(existingTasks.map(t => [t.id, t]))
 
+      // Enforce v1 rule: SHARED + acceptEdits is forbidden
+      for (const t of input.tasks) {
+        const env = t.environmentStrategy ?? 'ISOLATED'
+        const perm = t.permissionMode ?? (env === 'SHARED' ? 'readOnly' : 'acceptEdits')
+        if (env === 'SHARED' && perm === 'acceptEdits') {
+          return { ok: false, output: `Task "${t.id}": SHARED + acceptEdits is not allowed in v1. Use ISOLATED for write access.` }
+        }
+      }
+
       const validation = validateTaskBatch(input.tasks, existingMap)
       if (!validation.ok) {
         return {
@@ -102,6 +111,10 @@ function createTaskCreateBatchTool(
         })
         created.push(task)
       }
+
+      // Rebuild dependents index from blockedBy
+      const { rebuildDependents } = await import('../tasks/store.js')
+      await rebuildDependents(sessionId)
 
       const dispatchResult = await scanAndDispatch(getSchedulerCtx())
 
@@ -245,6 +258,13 @@ function createTaskUpdateTool(getSessionId: () => string) {
         return { ok: false, output: `Cannot update completed task "${input.id}".` }
       }
 
+      // Enforce v1 rule: SHARED + acceptEdits is forbidden
+      const env = input.environmentStrategy ?? task.environmentStrategy
+      const perm = task.permissionMode
+      if (env === 'SHARED' && perm === 'acceptEdits') {
+        return { ok: false, output: `Task "${input.id}": SHARED + acceptEdits is not allowed in v1. Cannot set strategy to SHARED when permission is acceptEdits.` }
+      }
+
       if (input.blockedBy) {
         const allTasks = await store.listTasks(sessionId)
         const allIds = new Set(allTasks.map(t => t.id))
@@ -264,6 +284,12 @@ function createTaskUpdateTool(getSessionId: () => string) {
       if (input.maxAttempts !== undefined) updates.maxAttempts = input.maxAttempts
 
       const updated = await store.updateTask(sessionId, input.id, updates as any)
+
+      // Rebuild dependents if blockedBy changed
+      if (input.blockedBy !== undefined) {
+        await store.rebuildDependents(sessionId)
+      }
+
       return {
         ok: true,
         output: `Task "${input.id}" updated.\nStatus: ${updated?.status}\nSubject: ${updated?.subject}`,

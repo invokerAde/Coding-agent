@@ -1518,8 +1518,17 @@ export async function recoverSubagentsForSession(
     }
   }
 
-  // Recover interrupted tasks from task store
-  const interruptedTasks = await recoverInterruptedTasks(sessionId)
+  // Collect active agent IDs from background registry (still-running subagents)
+  const { backgroundRegistry } = await import('./subagents/background-registry.js')
+  const activeAgentIds = new Set(
+    backgroundRegistry
+      .listBySession(sessionId)
+      .filter(t => t.status === 'running')
+      .map(t => t.agentId)
+  )
+
+  // Recover interrupted tasks from task store, skipping tasks with active subagents
+  const interruptedTasks = await recoverInterruptedTasks(sessionId, { activeAgentIds })
 
   if (interruptedTasks.length > 0) {
     const taskSummary = interruptedTasks.map(t =>
@@ -1533,25 +1542,6 @@ export async function recoverSubagentsForSession(
       summary: `${interruptedTasks.length} task(s) interrupted due to restart.`,
       result: `Interrupted tasks:\n${taskSummary}\n\nTasks with attempts < maxAttempts will be retried on next dispatch. Tasks at maxAttempts remain in failed/blocked state.`,
     })
-  }
-
-  // Only mark as interrupted tasks whose agentId is NOT in the active registry
-  const { backgroundRegistry } = await import('./subagents/background-registry.js')
-  const activeAgentIds = new Set(
-    backgroundRegistry
-      .listBySession(sessionId)
-      .filter(t => t.status === 'running')
-      .map(t => t.agentId)
-  )
-
-  const tasks = await listTasks(sessionId)
-  for (const task of tasks) {
-    if (task.status === 'in_progress' && task.agentId && activeAgentIds.has(task.agentId)) {
-      // Task's subagent is still running — don't mark as interrupted
-      // The original recoverInterruptedTasks already ran; we'd need a more nuanced approach
-      // For v1, the simple approach is sufficient: in_progress tasks without an active
-      // background registry entry get marked interrupted
-    }
   }
 
   return notifications

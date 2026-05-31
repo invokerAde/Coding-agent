@@ -255,8 +255,9 @@ export async function blockDependents(
   failedTaskId: string,
 ): Promise<void> {
   const tasks = await listTasks(sessionId)
+  const terminalStatuses: Set<string> = new Set(['completed', 'failed', 'interrupted'])
   for (const task of tasks) {
-    if (task.blockedBy.includes(failedTaskId) && task.status === 'ready') {
+    if (task.blockedBy.includes(failedTaskId) && !terminalStatuses.has(task.status)) {
       await updateTask(sessionId, task.id, { status: 'blocked' })
       await appendTaskEvent(sessionId, {
         timestamp: new Date().toISOString(),
@@ -268,12 +269,18 @@ export async function blockDependents(
   }
 }
 
-export async function recoverInterruptedTasks(sessionId: string): Promise<TaskNode[]> {
+export async function recoverInterruptedTasks(
+  sessionId: string,
+  opts?: { activeAgentIds?: Set<string> },
+): Promise<TaskNode[]> {
+  const activeIds = opts?.activeAgentIds ?? new Set<string>()
   const tasks = await listTasks(sessionId)
   const interrupted: TaskNode[] = []
 
   for (const task of tasks) {
     if (task.status !== 'in_progress') continue
+    // Skip tasks whose subagent is still running (has active background registry entry)
+    if (task.agentId && activeIds.has(task.agentId)) continue
     task.status = 'interrupted'
     task.updatedAt = new Date().toISOString()
     await writeTask(sessionId, task)
@@ -287,4 +294,29 @@ export async function recoverInterruptedTasks(sessionId: string): Promise<TaskNo
   }
 
   return interrupted
+}
+
+/** Rebuild all tasks' `dependents` fields from `blockedBy` (derived index). */
+export async function rebuildDependents(sessionId: string): Promise<void> {
+  const tasks = await listTasks(sessionId)
+
+  // Clear all dependents
+  for (const task of tasks) {
+    task.dependents = []
+  }
+
+  // Populate: for each task, add it to each blocker's dependents
+  for (const task of tasks) {
+    for (const blockerId of task.blockedBy) {
+      const blocker = tasks.find(t => t.id === blockerId)
+      if (blocker) {
+        blocker.dependents.push(task.id)
+      }
+    }
+  }
+
+  // Persist all
+  for (const task of tasks) {
+    await writeTask(sessionId, task)
+  }
 }
