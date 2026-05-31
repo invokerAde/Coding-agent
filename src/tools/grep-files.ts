@@ -27,21 +27,38 @@ export const grepFilesTool: ToolDefinition<Input> = {
     path: z.string().optional(),
   }),
   async run(input, context) {
-    const args = ['-n', '--no-heading', input.pattern]
-    if (input.path) {
-      args.push(await resolveToolPath(context, input.path, 'search'))
-    } else {
-      args.push('.')
-    }
+    const targetPath = input.path
+      ? await resolveToolPath(context, input.path, 'search')
+      : '.'
 
-    const result = await execFileAsync('rg', args, {
-      cwd: context.cwd,
-      maxBuffer: 1024 * 1024,
-    })
+    // Try ripgrep first, fall back to git grep
+    let output: string
+    try {
+      const result = await execFileAsync('rg', ['-n', '--no-heading', input.pattern, targetPath], {
+        cwd: context.cwd,
+        maxBuffer: 1024 * 1024,
+      })
+      output = (result.stdout || result.stderr || '').trim()
+    } catch (err: any) {
+      if (err?.code === 'ENOENT') {
+        // rg not installed — fall back to git grep
+        try {
+          const result = await execFileAsync('git', ['grep', '-n', '-I', input.pattern, '--', targetPath], {
+            cwd: context.cwd,
+            maxBuffer: 1024 * 1024,
+          })
+          output = (result.stdout || result.stderr || '').trim()
+        } catch (gitErr: any) {
+          return { ok: false, output: `grep failed: rg not installed, git grep also failed: ${gitErr?.message || String(gitErr)}` }
+        }
+      } else {
+        return { ok: false, output: `grep failed: ${err?.message || String(err)}` }
+      }
+    }
 
     return {
       ok: true,
-      output: (result.stdout || result.stderr || '').trim() || '(no matches)',
+      output: output || '(no matches)',
     }
   },
 }

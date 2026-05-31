@@ -76,6 +76,8 @@ async function dispatchIsolatedTask(
     )
     worktreePath = result.worktreePath
     branch = result.branch
+    // Auto-trust worktree for edits so subagents don't need approval in non-TTY mode
+    ctx.permissions?.addTrustedEditDirectory(worktreePath)
     await updateTask(ctx.sessionId, task.id, { worktree: worktreePath, branchName: branch })
     await appendTaskEvent(ctx.sessionId, {
       timestamp: new Date().toISOString(),
@@ -243,8 +245,7 @@ export async function scanAndDispatch(ctx: SchedulerContext): Promise<{
   let dispatched = 0
 
   for (const candidate of candidates) {
-    const availableSlots = MAX_CONCURRENT - inProgress - dispatched
-    if (dispatched >= availableSlots) break
+    if (inProgress + dispatched >= MAX_CONCURRENT) break
 
     // ── Atomic claim: re-read, validate, write in_progress ──
     const fresh = await readTask(ctx.sessionId, candidate.id)

@@ -15,7 +15,7 @@ function createTaskCreateBatchTool(
 ) {
   return {
     name: 'task_create_batch',
-    description: 'Batch-create tasks in the persistent DAG. Tasks with no blockers are immediately marked ready.',
+    description: 'Batch-create tasks in the persistent DAG. Tasks with no blockers are immediately marked ready. IMPORTANT: SHARED tasks MUST use readOnly (verification only). ISOLATED tasks can use acceptEdits (implementation). SHARED + acceptEdits is FORBIDDEN.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -26,7 +26,14 @@ function createTaskCreateBatchTool(
             properties: {
               id: { type: 'string', description: 'Stable task ID (e.g. task-001)' },
               subject: { type: 'string', description: 'Short description' },
-              description: { type: 'string', description: 'Full prompt/instructions for the subagent' },
+              description: {
+                type: 'string',
+                description: [
+                  'Full instructions for the subagent. Use RELATIVE file paths (e.g. "src/app.js") — NOT absolute paths.',
+                  'The subagent runs in an ISOLATED worktree; it CANNOT access the main workspace directory.',
+                  'Commands run under bash: use cp/mv/rm/ls (NOT copy/del/dir/ren).',
+                ].join(' '),
+              },
               blockedBy: {
                 type: 'array',
                 items: { type: 'string' },
@@ -35,17 +42,17 @@ function createTaskCreateBatchTool(
               subagentType: {
                 type: 'string',
                 enum: ['implementation', 'verification', 'fork'],
-                description: 'Default: implementation for ISOLATED, verification for SHARED',
+                description: 'implementation for code writing (requires ISOLATED), verification for code review (use SHARED+readOnly), fork for context inheritance',
               },
               permissionMode: {
                 type: 'string',
                 enum: ['readOnly', 'acceptEdits'],
-                description: 'Default: acceptEdits for ISOLATED, readOnly for SHARED',
+                description: 'readOnly = can only read files (use with SHARED). acceptEdits = can write files (use with ISOLATED, default for implementation)',
               },
               environmentStrategy: {
                 type: 'string',
                 enum: ['SHARED', 'ISOLATED'],
-                description: 'Default: ISOLATED',
+                description: 'ISOLATED = separate git worktree for safe code writing (default). SHARED = runs in main workspace, readOnly ONLY, forbidden with acceptEdits.',
               },
               baseRef: { type: 'string', description: 'Git ref to base worktree on. Default: HEAD' },
               maxAttempts: { type: 'number', description: 'Max retry attempts. Default: 1' },
@@ -66,7 +73,15 @@ function createTaskCreateBatchTool(
         const env = t.environmentStrategy ?? 'ISOLATED'
         const perm = t.permissionMode ?? (env === 'SHARED' ? 'readOnly' : 'acceptEdits')
         if (env === 'SHARED' && perm === 'acceptEdits') {
-          return { ok: false, output: `Task "${t.id}": SHARED + acceptEdits is not allowed in v1. Use ISOLATED for write access.` }
+          return {
+            ok: false,
+            output: [
+              `Task "${t.id}": SHARED + acceptEdits is FORBIDDEN.`,
+              `To fix: either set environmentStrategy to "ISOLATED" (recommended for code writing),`,
+              `or set permissionMode to "readOnly" (for verification tasks only).`,
+              `Example: { environmentStrategy: "ISOLATED", permissionMode: "acceptEdits" } for implementation tasks.`,
+            ].join('\n'),
+          }
         }
       }
 
@@ -222,7 +237,14 @@ function createTaskUpdateTool(getSessionId: () => string) {
       properties: {
         id: { type: 'string', description: 'Task ID to update' },
         subject: { type: 'string', description: 'New subject' },
-        description: { type: 'string', description: 'New prompt/description' },
+        description: {
+          type: 'string',
+          description: [
+            'New instructions for the subagent. Use RELATIVE file paths (e.g. "src/app.js") — NOT absolute.',
+            'The subagent runs in an ISOLATED worktree; it CANNOT access the main workspace directory.',
+            'Commands run under bash: use cp/mv/rm/ls (NOT copy/del/dir/ren).',
+          ].join(' '),
+        },
         blockedBy: {
           type: 'array',
           items: { type: 'string' },
@@ -231,6 +253,11 @@ function createTaskUpdateTool(getSessionId: () => string) {
         environmentStrategy: {
           type: 'string',
           enum: ['SHARED', 'ISOLATED'],
+        },
+        permissionMode: {
+          type: 'string',
+          enum: ['readOnly', 'acceptEdits'],
+          description: 'Change task permission mode (required when switching to SHARED strategy)',
         },
         baseRef: { type: 'string', description: 'New base git ref' },
         maxAttempts: { type: 'number', description: 'New max attempts' },
@@ -243,6 +270,7 @@ function createTaskUpdateTool(getSessionId: () => string) {
       description?: string
       blockedBy?: string[]
       environmentStrategy?: 'SHARED' | 'ISOLATED'
+      permissionMode?: 'readOnly' | 'acceptEdits'
       baseRef?: string
       maxAttempts?: number
     }, _ctx: ToolContext): Promise<ToolResult> => {
@@ -259,10 +287,15 @@ function createTaskUpdateTool(getSessionId: () => string) {
       }
 
       // Enforce v1 rule: SHARED + acceptEdits is forbidden
-      const env = input.environmentStrategy ?? task.environmentStrategy
-      const perm = task.permissionMode
-      if (env === 'SHARED' && perm === 'acceptEdits') {
-        return { ok: false, output: `Task "${input.id}": SHARED + acceptEdits is not allowed in v1. Cannot set strategy to SHARED when permission is acceptEdits.` }
+      const effectivePerm = input.permissionMode ?? task.permissionMode
+      if (input.environmentStrategy === 'SHARED' && effectivePerm === 'acceptEdits') {
+        return {
+          ok: false,
+          output: [
+            `Task "${input.id}": SHARED + acceptEdits is FORBIDDEN.`,
+            `To fix: set environmentStrategy to "ISOLATED", or also set permissionMode to "readOnly".`,
+          ].join('\n'),
+        }
       }
 
       if (input.blockedBy) {
@@ -280,6 +313,7 @@ function createTaskUpdateTool(getSessionId: () => string) {
       if (input.description !== undefined) updates.description = input.description
       if (input.blockedBy !== undefined) updates.blockedBy = input.blockedBy
       if (input.environmentStrategy !== undefined) updates.environmentStrategy = input.environmentStrategy
+      if (input.permissionMode !== undefined) updates.permissionMode = input.permissionMode
       if (input.baseRef !== undefined) updates.baseRef = input.baseRef
       if (input.maxAttempts !== undefined) updates.maxAttempts = input.maxAttempts
 

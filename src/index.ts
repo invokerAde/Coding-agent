@@ -19,6 +19,9 @@ import { loadEphemeralKnowledge, type EphemeralKnowledgeBlock } from './memory.j
 import { createDefaultToolRegistry, hydrateMcpTools } from './tools/index.js'
 import { createAgentTaskTool } from './tools/agent-tool.js'
 import { createAgentTaskDispatch } from './subagents/dispatch.js'
+import { createTaskTools } from './tools/task-tools.js'
+import { setStoreWorkspace } from './tasks/store.js'
+import { scanAndDispatch } from './tasks/scheduler.js'
 import type { ToolContext, ToolResult } from './tool.js'
 import type { ChatMessage } from './types.js'
 import { renderBanner } from './ui.js'
@@ -41,6 +44,10 @@ async function main(): Promise<void> {
   process.chdir(launch.cwd)
   const cwd = process.cwd()
   const argv = launch.argv
+
+  // Initialize task store to workspace-local path for both TTY and non-TTY paths
+  setStoreWorkspace(cwd)
+  const taskSessionId = crypto.randomUUID().slice(0, 8)
 
   let resumeTarget: string | 'picker' | undefined
   const resumeIndex = argv.indexOf('--resume')
@@ -107,7 +114,7 @@ async function main(): Promise<void> {
     modelAdapter: model,
     tools,
     permissions,
-    sessionId: '',
+    sessionId: taskSessionId,
     onBackgroundComplete(notification: RecoveredSubagentNotification) {
       pendingSubagentNotifications.push(notification)
     },
@@ -137,6 +144,36 @@ async function main(): Promise<void> {
     mutates: true,
     roles: ['orchestrator'],
   }])
+
+  // Register task DAG tools for both TTY and non-TTY paths
+  const taskTools = createTaskTools({
+    getSessionId: () => taskSessionId,
+    getSchedulerCtx: () => ({
+      sessionId: taskSessionId,
+      cwd,
+      modelAdapter: model,
+      tools,
+      permissions,
+      model: runtime?.model,
+    }),
+  })
+  for (const toolDef of taskTools) {
+    tools.registerResidentCapabilities([{
+      id: toolDef.name,
+      name: toolDef.name,
+      description: toolDef.description,
+      source: 'builtin' as const,
+      kind: 'native' as const,
+      searchHints: [toolDef.name],
+      deferPolicy: 'resident' as const,
+      isEnabled: true,
+      priority: 100,
+      inputSchema: toolDef.inputSchema,
+      roles: ['orchestrator'] as Array<'orchestrator'>,
+      mutates: toolDef.name === 'task_create_batch' || toolDef.name === 'task_update' || toolDef.name === 'task_dispatch_ready',
+      run: toolDef.run as (input: unknown, context: ToolContext) => Promise<ToolResult>,
+    }])
+  }
 
   let sessionMessages: ChatMessage[] = []
   const contentReplacementState = createContentReplacementState()
@@ -330,6 +367,16 @@ async function main(): Promise<void> {
       } finally {
         permissions.endTurn()
       }
+
+      // Auto-dispatch ready tasks after each turn (non-TTY path)
+      scanAndDispatch({
+        sessionId: taskSessionId,
+        cwd,
+        modelAdapter: model,
+        tools,
+        permissions,
+        model: runtime?.model,
+      }).catch(() => {})
 
       const lastAssistant = [...sessionMessages]
         .reverse()

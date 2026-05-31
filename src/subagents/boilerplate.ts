@@ -16,6 +16,12 @@ const IMPLEMENTATION_PROMPT = [
   'Follow the prompt from the orchestrator precisely.',
   'Make minimal, focused changes — do not refactor unrelated code.',
   '',
+  'IMPORTANT: You are running in an ISOLATED worktree (separate git checkout).',
+  'Use RELATIVE file paths (e.g. "index.html", "src/app.js") — NOT absolute paths.',
+  'All file operations (read, write, edit) must use paths relative to your worktree root.',
+  'Do NOT reference the main workspace path in your tool calls.',
+  'Commands run under bash -lc. Use Unix commands: cp (not copy), ls (not dir), rm (not del), mv (not ren).',
+  '',
   SHARED_CONTRACT,
 ].join('\n')
 

@@ -168,6 +168,8 @@ export class PermissionManager {
   private readonly sessionDeniedEdits = new Set<string>()
   private readonly turnAllowedEdits = new Set<string>()
   private turnAllowAllEdits = false
+  /** Directories where edits are always auto-approved (e.g. ISOLATED worktrees). */
+  private readonly trustedEditDirectories = new Set<string>()
   private ready: Promise<void>
 
   constructor(
@@ -217,6 +219,16 @@ export class PermissionManager {
   endTurn(): void {
     this.turnAllowedEdits.clear()
     this.turnAllowAllEdits = false
+  }
+
+  /** Auto-approve edits within this directory (e.g. ISOLATED worktree roots). Survives turns. */
+  addTrustedEditDirectory(dir: string): void {
+    this.trustedEditDirectories.add(normalizePath(dir))
+  }
+
+  /** Remove a previously trusted edit directory. */
+  removeTrustedEditDirectory(dir: string): void {
+    this.trustedEditDirectories.delete(normalizePath(dir))
   }
 
   getSummary(): string[] {
@@ -422,7 +434,8 @@ export class PermissionManager {
       this.sessionAllowedEdits.has(normalizedTarget) ||
       this.turnAllowedEdits.has(normalizedTarget) ||
       this.turnAllowAllEdits ||
-      this.allowedEditPatterns.has(normalizedTarget)
+      this.allowedEditPatterns.has(normalizedTarget) ||
+      matchesDirectoryPrefix(normalizedTarget, this.trustedEditDirectories)
     ) {
       return
     }

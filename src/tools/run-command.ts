@@ -38,6 +38,10 @@ const DEVELOPMENT_COMMANDS = new Set([
   'bash',
   'sh',
   'bun',
+  'cp',
+  'mv',
+  'mkdir',
+  'rm',
 ])
 
 function isAllowedCommand(command: string): boolean {
@@ -190,13 +194,17 @@ export const runCommandTool: ToolDefinition<Input> = {
 
     const knownCommand = isAllowedCommand(normalized.command)
 
-    const command = useShell ? 'bash' : normalized.command
-    const args = useShell
+    // Commands that only exist inside bash, not as standalone .exe on Windows
+    const BASH_ONLY = new Set(['cp', 'mv', 'mkdir', 'rm', 'ls', 'cat', 'grep', 'sed', 'find', 'head', 'tail', 'wc', 'pwd', 'echo', 'df', 'du', 'free', 'uname', 'uptime', 'whoami'])
+    const needsBash = useShell || BASH_ONLY.has(normalized.command)
+
+    const command = needsBash ? 'bash' : normalized.command
+    const args = needsBash
       ? ['-lc', backgroundShell ? stripTrailingBackgroundOperator(input.command) : input.command]
       : normalized.args
 
     const forcePromptReason =
-      !useShell && !knownCommand
+      !needsBash && !knownCommand
         ? `Unknown command '${normalized.command}' is not in the built-in read-only/development set`
         : undefined
 
@@ -204,7 +212,7 @@ export const runCommandTool: ToolDefinition<Input> = {
       await context.permissions?.ensureCommand(command, args, effectiveCwd, {
         forcePromptReason,
       })
-    } else if (useShell || !isReadOnlyCommand(normalized.command)) {
+    } else if (needsBash || !isReadOnlyCommand(normalized.command)) {
       await context.permissions?.ensureCommand(command, args, effectiveCwd)
     }
 

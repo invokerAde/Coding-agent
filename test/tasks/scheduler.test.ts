@@ -223,6 +223,38 @@ describe('Scheduler atomicity', () => {
     assert.equal(result2.dispatched, 0)
   })
 
+  it('fills all available slots when no tasks are already running', async () => {
+    const fullSessionId = 'test-session-atomic-fill'
+
+    for (let i = 1; i <= 3; i++) {
+      await writeTask(fullSessionId, {
+        id: `fill-task-${i}`,
+        subject: `Fill slot ${i}`,
+        description: 'Should be claimed to fill capacity',
+        status: 'ready',
+        blockedBy: [],
+        dependents: [],
+        subagentType: 'verification' as const,
+        permissionMode: 'readOnly' as const,
+        environmentStrategy: 'SHARED' as const,
+        baseRef: 'HEAD',
+        attempts: 0,
+        maxAttempts: 1,
+        createdAt: new Date(Date.UTC(2020, 0, i)).toISOString(),
+        updatedAt: new Date(Date.UTC(2020, 0, i)).toISOString(),
+      })
+    }
+
+    const result = await scanAndDispatch(makeCtx({ sessionId: fullSessionId }))
+    assert.equal(result.dispatched, 3)
+
+    for (let i = 1; i <= 3; i++) {
+      const claimed = await readTask(fullSessionId, `fill-task-${i}`)
+      assert.notEqual(claimed!.status, 'ready')
+      assert.ok(claimed!.agentId)
+    }
+  })
+
   it('does not dispatch when MAX_CONCURRENT reached by claimed tasks', async () => {
     const concurrentSessionId = 'test-session-atomic-concurrent'
 

@@ -8,3 +8,6 @@ dist/
 # MiniCode local artifacts
 .mini-code/settings.local.json
 .mini-code/sessions/
+.mini-code/tasks/
+.mini-code/worktrees/
+.mini-code/subagents/
