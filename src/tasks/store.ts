@@ -253,3 +253,24 @@ export async function blockDependents(
     }
   }
 }
+
+export async function recoverInterruptedTasks(sessionId: string): Promise<TaskNode[]> {
+  const tasks = await listTasks(sessionId)
+  const interrupted: TaskNode[] = []
+
+  for (const task of tasks) {
+    if (task.status !== 'in_progress') continue
+    task.status = 'interrupted'
+    task.updatedAt = new Date().toISOString()
+    await writeTask(sessionId, task)
+    await appendTaskEvent(sessionId, {
+      timestamp: new Date().toISOString(),
+      type: 'task_interrupted',
+      taskId: task.id,
+      payload: { reason: 'Process restart — in_progress task recovered as interrupted' },
+    })
+    interrupted.push(task)
+  }
+
+  return interrupted
+}
