@@ -72,23 +72,23 @@ function createTaskCreateBatchTool(
       const created: TaskNode[] = []
       const now = new Date().toISOString()
 
-      for (const input of input.tasks) {
-        const hasBlockers = (input.blockedBy ?? []).length > 0
-        const envStrategy = input.environmentStrategy ?? 'ISOLATED'
+      for (const taskDef of input.tasks) {
+        const hasBlockers = (taskDef.blockedBy ?? []).length > 0
+        const envStrategy = taskDef.environmentStrategy ?? 'ISOLATED'
 
         const task: TaskNode = {
-          id: input.id,
-          subject: input.subject,
-          description: input.description,
+          id: taskDef.id,
+          subject: taskDef.subject,
+          description: taskDef.description,
           status: hasBlockers ? 'pending' : 'ready',
-          blockedBy: input.blockedBy ?? [],
+          blockedBy: taskDef.blockedBy ?? [],
           dependents: [],
-          subagentType: input.subagentType ?? (envStrategy === 'SHARED' ? 'verification' : 'implementation'),
-          permissionMode: input.permissionMode ?? (envStrategy === 'SHARED' ? 'readOnly' : 'acceptEdits'),
+          subagentType: taskDef.subagentType ?? (envStrategy === 'SHARED' ? 'verification' : 'implementation'),
+          permissionMode: taskDef.permissionMode ?? (envStrategy === 'SHARED' ? 'readOnly' : 'acceptEdits'),
           environmentStrategy: envStrategy,
-          baseRef: input.baseRef ?? 'HEAD',
+          baseRef: taskDef.baseRef ?? 'HEAD',
           attempts: 0,
-          maxAttempts: input.maxAttempts ?? 1,
+          maxAttempts: taskDef.maxAttempts ?? 1,
           createdAt: now,
           updatedAt: now,
         }
