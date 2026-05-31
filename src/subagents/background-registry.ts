@@ -10,6 +10,8 @@ export interface BackgroundSubagentTask {
   startedAt: number
   completedAt?: number
   notification?: TaskNotification
+  /** Task-level abort controller — survives parent turn abort for scheduler-managed tasks. */
+  abortController?: AbortController
 }
 
 export class BackgroundRegistry {
@@ -72,6 +74,17 @@ export class BackgroundRegistry {
       }))
 
     return { running, completed, failed, interrupted, recent }
+  }
+
+  abortTask(agentId: string): void {
+    const task = this.tasks.get(agentId)
+    if (task?.abortController) {
+      task.abortController.abort()
+    }
+  }
+
+  remove(agentId: string): void {
+    this.tasks.delete(agentId)
   }
 }
 
