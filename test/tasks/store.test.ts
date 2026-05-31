@@ -1,0 +1,222 @@
+import { describe, it, before, after } from 'node:test'
+import assert from 'node:assert/strict'
+import path from 'node:path'
+import os from 'node:os'
+import { randomUUID } from 'node:crypto'
+import {
+  setStoreBaseDir,
+  resetStoreBaseDir,
+  writeTask,
+  readTask,
+  listTasks,
+  updateTask,
+  detectCycle,
+  validateTaskBatch,
+  resolveDependents,
+  appendTaskEvent,
+  readTaskEvents,
+} from '../../src/tasks/store.js'
+
+const TEST_DIR = path.join(os.tmpdir(), `mini-code-test-store-${randomUUID()}`)
+
+describe('Task Store CRUD', () => {
+  const sessionId = 'test-session-1'
+
+  before(() => {
+    setStoreBaseDir(TEST_DIR)
+  })
+
+  after(() => {
+    resetStoreBaseDir()
+  })
+
+  it('writes and reads a task', async () => {
+    const task = {
+      id: 'task-001',
+      subject: 'Test task',
+      description: 'Do something',
+      status: 'ready' as const,
+      blockedBy: [] as string[],
+      dependents: [] as string[],
+      subagentType: 'implementation' as const,
+      permissionMode: 'acceptEdits' as const,
+      environmentStrategy: 'ISOLATED' as const,
+      baseRef: 'HEAD',
+      attempts: 0,
+      maxAttempts: 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    }
+
+    await writeTask(sessionId, task)
+    const read = await readTask(sessionId, 'task-001')
+
+    assert.ok(read)
+    assert.equal(read!.id, 'task-001')
+    assert.equal(read!.subject, 'Test task')
+    assert.equal(read!.status, 'ready')
+  })
+
+  it('lists all tasks', async () => {
+    await writeTask(sessionId, {
+      id: 'task-002',
+      subject: 'Task 2',
+      description: 'Second task',
+      status: 'pending',
+      blockedBy: ['task-001'],
+      dependents: [],
+      subagentType: 'verification' as const,
+      permissionMode: 'readOnly' as const,
+      environmentStrategy: 'SHARED' as const,
+      baseRef: 'HEAD',
+      attempts: 0,
+      maxAttempts: 2,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    })
+
+    const tasks = await listTasks(sessionId)
+    assert.ok(tasks.length >= 1)
+    assert.ok(tasks.some(t => t.id === 'task-002'))
+  })
+
+  it('updates a task', async () => {
+    const updated = await updateTask(sessionId, 'task-001', {
+      status: 'in_progress' as const,
+      attempts: 1,
+    })
+    assert.ok(updated)
+    assert.equal(updated!.status, 'in_progress')
+    assert.equal(updated!.attempts, 1)
+  })
+
+  it('returns null for missing task', async () => {
+    const task = await readTask(sessionId, 'nonexistent')
+    assert.equal(task, null)
+  })
+})
+
+describe('Task Events', () => {
+  const sessionId = 'test-events'
+
+  before(() => {
+    setStoreBaseDir(TEST_DIR)
+  })
+
+  after(() => {
+    resetStoreBaseDir()
+  })
+
+  it('appends and reads events', async () => {
+    const event = {
+      timestamp: new Date().toISOString(),
+      type: 'task_created' as const,
+      taskId: 'evt-task-1',
+      payload: { subject: 'Test' },
+    }
+    await appendTaskEvent(sessionId, event)
+
+    const events = await readTaskEvents(sessionId)
+    assert.ok(events.length >= 1)
+    assert.equal(events[events.length - 1].taskId, 'evt-task-1')
+  })
+})
+
+describe('DAG Validation', () => {
+  it('detects no cycle in a valid DAG', () => {
+    const tasks = new Map()
+    tasks.set('a', { id: 'a', blockedBy: [] })
+    tasks.set('b', { id: 'b', blockedBy: ['a'] })
+    tasks.set('c', { id: 'c', blockedBy: ['a'] })
+    tasks.set('d', { id: 'd', blockedBy: ['b', 'c'] })
+
+    const cycle = detectCycle(tasks)
+    assert.equal(cycle, null)
+  })
+
+  it('detects a cycle', () => {
+    const tasks = new Map()
+    tasks.set('a', { id: 'a', blockedBy: ['c'] })
+    tasks.set('b', { id: 'b', blockedBy: ['a'] })
+    tasks.set('c', { id: 'c', blockedBy: ['b'] })
+
+    const cycle = detectCycle(tasks)
+    assert.ok(cycle)
+    assert.ok(cycle!.length > 0)
+  })
+
+  it('rejects missing dependencies in batch', () => {
+    const existing = new Map()
+    const inputs = [
+      { id: 'task-1', subject: 'One', description: 'First', blockedBy: ['task-2'] },
+    ]
+    const result = validateTaskBatch(inputs, existing)
+    assert.equal(result.ok, false)
+    assert.ok(result.errors.some(e => e.includes('task-2')))
+  })
+
+  it('rejects duplicate task IDs', () => {
+    const existing = new Map()
+    existing.set('task-1', { id: 'task-1', blockedBy: [] })
+    const inputs = [
+      { id: 'task-1', subject: 'Duplicate', description: 'Duplicate' },
+    ]
+    const result = validateTaskBatch(inputs, existing)
+    assert.equal(result.ok, false)
+  })
+})
+
+describe('Dependency Resolution', () => {
+  const sessionId = 'test-deps'
+
+  before(() => {
+    setStoreBaseDir(TEST_DIR)
+  })
+
+  after(() => {
+    resetStoreBaseDir()
+  })
+
+  it('unblocks dependents when a task completes', async () => {
+    await writeTask(sessionId, {
+      id: 'parent',
+      subject: 'Parent',
+      description: 'Parent task',
+      status: 'completed',
+      blockedBy: [],
+      dependents: [],
+      subagentType: 'implementation' as const,
+      permissionMode: 'acceptEdits' as const,
+      environmentStrategy: 'ISOLATED' as const,
+      baseRef: 'HEAD',
+      attempts: 1,
+      maxAttempts: 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    })
+
+    await writeTask(sessionId, {
+      id: 'child',
+      subject: 'Child',
+      description: 'Child task',
+      status: 'pending',
+      blockedBy: ['parent'],
+      dependents: [],
+      subagentType: 'implementation' as const,
+      permissionMode: 'acceptEdits' as const,
+      environmentStrategy: 'ISOLATED' as const,
+      baseRef: 'HEAD',
+      attempts: 0,
+      maxAttempts: 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    })
+
+    const unblocked = await resolveDependents(sessionId, 'parent')
+    assert.ok(unblocked.includes('child'))
+
+    const child = await readTask(sessionId, 'child')
+    assert.equal(child!.status, 'ready')
+    assert.equal(child!.blockedBy.length, 0)
+  })
+})

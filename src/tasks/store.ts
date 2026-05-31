@@ -6,8 +6,22 @@ import { isEnoentError } from '../utils/errors.js'
 import type { TaskNode, TaskEvent, TaskCreateInput } from './types.js'
 import { TASKS_DIR_NAME } from './types.js'
 
+let _baseDir: string | null = null
+
+export function setStoreBaseDir(dir: string): void {
+  _baseDir = dir
+}
+
+export function resetStoreBaseDir(): void {
+  _baseDir = null
+}
+
+function getBaseDir(): string {
+  return _baseDir ?? MINI_CODE_DIR
+}
+
 function tasksDir(sessionId: string): string {
-  return path.join(MINI_CODE_DIR, TASKS_DIR_NAME, sessionId)
+  return path.join(getBaseDir(), TASKS_DIR_NAME, sessionId)
 }
 
 function taskFilePath(sessionId: string, taskId: string): string {
