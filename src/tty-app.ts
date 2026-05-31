@@ -811,7 +811,7 @@ async function resumeSession(
     for (const notif of recovered) {
       const notificationText = [
         '<task-notification>',
-        `  <task-id>${notif.agentId}</task-id>`,
+        `  <task-id>${notif.taskId ?? notif.agentId}</task-id>`,
         `  <status>${notif.status}</status>`,
         `  <summary>${notif.summary}</summary>`,
         `  <result>${notif.result}</result>`,
@@ -824,8 +824,10 @@ async function resumeSession(
         isMeta: true,
       } as ChatMessage)
 
-      // Mark as consumed so future resumes don't re-inject
-      markAgentNotificationConsumed(args.cwd, sessionId, notif.agentId).catch(() => {})
+      // Mark as consumed so future resumes don't re-inject (subagent side-chain only)
+      if (!notif.taskId) {
+        markAgentNotificationConsumed(args.cwd, sessionId, notif.agentId).catch(() => {})
+      }
     }
   }
 }
@@ -1295,7 +1297,7 @@ async function handleInput(
       for (const notif of args.pendingSubagentNotifications) {
         const notificationText = [
           '<task-notification>',
-          `  <task-id>${notif.agentId}</task-id>`,
+          `  <task-id>${notif.taskId ?? notif.agentId}</task-id>`,
           `  <status>${notif.status}</status>`,
           `  <summary>${notif.summary}</summary>`,
           `  <result>${notif.result}</result>`,
@@ -1308,8 +1310,10 @@ async function handleInput(
           isMeta: true,
         } as ChatMessage)
 
-        // Mark as consumed so future resumes don't re-inject
-        markAgentNotificationConsumed(args.cwd, args.sessionId, notif.agentId).catch(() => {})
+        // Mark as consumed so future resumes don't re-inject (subagent side-chain only)
+        if (!notif.taskId) {
+          markAgentNotificationConsumed(args.cwd, args.sessionId, notif.agentId).catch(() => {})
+        }
       }
       // Clear after injection
       args.pendingSubagentNotifications.length = 0
