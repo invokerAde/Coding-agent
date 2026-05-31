@@ -262,6 +262,135 @@ describe('Dependency Resolution', () => {
     const blocked = await readTask(sessionId, 'pending-dep')
     assert.equal(blocked!.status, 'blocked')
   })
+
+  it('blockDependents does not block in_progress dependents', async () => {
+    const { blockDependents } = await import('../../src/tasks/store.js')
+
+    await writeTask(sessionId, {
+      id: 'failed-parent2',
+      subject: 'Failed parent 2',
+      description: 'Will fail',
+      status: 'failed' as const,
+      blockedBy: [],
+      dependents: [],
+      subagentType: 'implementation' as const,
+      permissionMode: 'acceptEdits' as const,
+      environmentStrategy: 'ISOLATED' as const,
+      baseRef: 'HEAD',
+      attempts: 1,
+      maxAttempts: 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    })
+
+    await writeTask(sessionId, {
+      id: 'running-dep',
+      subject: 'Already running',
+      description: 'Should stay in_progress',
+      status: 'in_progress' as const,
+      blockedBy: ['failed-parent2'],
+      dependents: [],
+      subagentType: 'implementation' as const,
+      permissionMode: 'acceptEdits' as const,
+      environmentStrategy: 'ISOLATED' as const,
+      baseRef: 'HEAD',
+      attempts: 0,
+      maxAttempts: 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    })
+
+    await blockDependents(sessionId, 'failed-parent2')
+
+    const running = await readTask(sessionId, 'running-dep')
+    assert.equal(running!.status, 'in_progress')
+  })
+
+  it('blockDependents does not re-block already blocked tasks', async () => {
+    const { blockDependents } = await import('../../src/tasks/store.js')
+
+    await writeTask(sessionId, {
+      id: 'failed-parent3',
+      subject: 'Failed parent 3',
+      description: 'Will fail',
+      status: 'failed' as const,
+      blockedBy: [],
+      dependents: [],
+      subagentType: 'implementation' as const,
+      permissionMode: 'acceptEdits' as const,
+      environmentStrategy: 'ISOLATED' as const,
+      baseRef: 'HEAD',
+      attempts: 1,
+      maxAttempts: 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    })
+
+    await writeTask(sessionId, {
+      id: 'already-blocked-dep',
+      subject: 'Already blocked',
+      description: 'Should stay blocked',
+      status: 'blocked' as const,
+      blockedBy: ['failed-parent3', 'other-failed'],
+      dependents: [],
+      subagentType: 'verification' as const,
+      permissionMode: 'readOnly' as const,
+      environmentStrategy: 'SHARED' as const,
+      baseRef: 'HEAD',
+      attempts: 0,
+      maxAttempts: 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    })
+
+    await blockDependents(sessionId, 'failed-parent3')
+
+    const blocked = await readTask(sessionId, 'already-blocked-dep')
+    assert.equal(blocked!.status, 'blocked')
+  })
+
+  it('blockDependents blocks ready dependents', async () => {
+    const { blockDependents } = await import('../../src/tasks/store.js')
+
+    await writeTask(sessionId, {
+      id: 'failed-parent4',
+      subject: 'Failed parent 4',
+      description: 'Will fail',
+      status: 'failed' as const,
+      blockedBy: [],
+      dependents: [],
+      subagentType: 'implementation' as const,
+      permissionMode: 'acceptEdits' as const,
+      environmentStrategy: 'ISOLATED' as const,
+      baseRef: 'HEAD',
+      attempts: 1,
+      maxAttempts: 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    })
+
+    await writeTask(sessionId, {
+      id: 'ready-dep',
+      subject: 'Ready dependent',
+      description: 'Should become blocked',
+      status: 'ready' as const,
+      blockedBy: ['failed-parent4'],
+      dependents: [],
+      subagentType: 'verification' as const,
+      permissionMode: 'readOnly' as const,
+      environmentStrategy: 'SHARED' as const,
+      baseRef: 'HEAD',
+      attempts: 0,
+      maxAttempts: 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    })
+
+    await blockDependents(sessionId, 'failed-parent4')
+
+    const blocked = await readTask(sessionId, 'ready-dep')
+    assert.equal(blocked!.status, 'blocked')
+  })
 })
 
 describe('Dependents Index', () => {

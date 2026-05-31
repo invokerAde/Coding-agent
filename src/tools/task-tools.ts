@@ -288,6 +288,20 @@ function createTaskUpdateTool(getSessionId: () => string) {
       // Rebuild dependents if blockedBy changed
       if (input.blockedBy !== undefined) {
         await store.rebuildDependents(sessionId)
+
+        // Re-evaluate status: if task was blocked and all new deps are done, make it ready
+        if (updated && (updated.status === 'blocked' || updated.status === 'pending')) {
+          const allTasks = await store.listTasks(sessionId)
+          const allDepsCompleted = updated.blockedBy.every(depId => {
+            const dep = allTasks.find(t => t.id === depId)
+            return dep?.status === 'completed'
+          })
+          if (allDepsCompleted && updated.blockedBy.length > 0) {
+            await store.updateTask(sessionId, input.id, { status: 'ready' })
+          } else if (allDepsCompleted && updated.blockedBy.length === 0) {
+            await store.updateTask(sessionId, input.id, { status: 'ready' })
+          }
+        }
       }
 
       return {

@@ -225,12 +225,14 @@ export async function resolveDependents(
   const unblocked: string[] = []
 
   for (const task of tasks) {
-    if (task.status !== 'pending') continue
+    if (task.status === 'completed' || task.status === 'failed' || task.status === 'interrupted') continue
+
     const remaining = task.blockedBy.filter(dep => {
       const depTask = taskMap.get(dep)
       return depTask?.status !== 'completed'
     })
-    if (remaining.length === 0 && task.blockedBy.length > 0) {
+
+    if (task.status === 'pending' && remaining.length === 0 && task.blockedBy.length > 0) {
       await updateTask(sessionId, task.id, {
         status: 'ready',
         blockedBy: remaining,
@@ -243,6 +245,7 @@ export async function resolveDependents(
       })
       unblocked.push(task.id)
     } else if (remaining.length !== task.blockedBy.length) {
+      // Clean up completed deps for ready/in_progress/blocked tasks
       await updateTask(sessionId, task.id, { blockedBy: remaining })
     }
   }
@@ -250,22 +253,27 @@ export async function resolveDependents(
   return unblocked
 }
 
+const TERMINAL_STATUSES: ReadonlySet<string> = new Set(['completed', 'failed', 'interrupted'])
+
 export async function blockDependents(
   sessionId: string,
   failedTaskId: string,
 ): Promise<void> {
   const tasks = await listTasks(sessionId)
-  const terminalStatuses: Set<string> = new Set(['completed', 'failed', 'interrupted'])
   for (const task of tasks) {
-    if (task.blockedBy.includes(failedTaskId) && !terminalStatuses.has(task.status)) {
-      await updateTask(sessionId, task.id, { status: 'blocked' })
-      await appendTaskEvent(sessionId, {
-        timestamp: new Date().toISOString(),
-        type: 'task_failed',
-        taskId: task.id,
-        payload: { reason: `Dependency "${failedTaskId}" failed` },
-      })
-    }
+    if (!task.blockedBy.includes(failedTaskId)) continue
+    // Never overwrite terminal statuses or in_progress (already running)
+    if (TERMINAL_STATUSES.has(task.status)) continue
+    if (task.status === 'in_progress') continue
+    if (task.status === 'blocked') continue
+    // Block pending and ready dependents
+    await updateTask(sessionId, task.id, { status: 'blocked' })
+    await appendTaskEvent(sessionId, {
+      timestamp: new Date().toISOString(),
+      type: 'task_failed',
+      taskId: task.id,
+      payload: { reason: `Dependency "${failedTaskId}" failed` },
+    })
   }
 }
 
@@ -273,7 +281,18 @@ export async function recoverInterruptedTasks(
   sessionId: string,
   opts?: { activeAgentIds?: Set<string> },
 ): Promise<TaskNode[]> {
-  const activeIds = opts?.activeAgentIds ?? new Set<string>()
+  // Auto-query background registry if caller doesn't provide active agent IDs
+  let activeIds = opts?.activeAgentIds
+  if (!activeIds) {
+    const { backgroundRegistry } = await import('../subagents/background-registry.js')
+    activeIds = new Set(
+      backgroundRegistry
+        .listBySession(sessionId)
+        .filter(t => t.status === 'running')
+        .map(t => t.agentId)
+    )
+  }
+
   const tasks = await listTasks(sessionId)
   const interrupted: TaskNode[] = []
 

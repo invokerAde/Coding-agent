@@ -1518,17 +1518,9 @@ export async function recoverSubagentsForSession(
     }
   }
 
-  // Collect active agent IDs from background registry (still-running subagents)
-  const { backgroundRegistry } = await import('./subagents/background-registry.js')
-  const activeAgentIds = new Set(
-    backgroundRegistry
-      .listBySession(sessionId)
-      .filter(t => t.status === 'running')
-      .map(t => t.agentId)
-  )
-
   // Recover interrupted tasks from task store, skipping tasks with active subagents
-  const interruptedTasks = await recoverInterruptedTasks(sessionId, { activeAgentIds })
+  // (recoverInterruptedTasks auto-queries backgroundRegistry for active agent IDs)
+  const interruptedTasks = await recoverInterruptedTasks(sessionId)
 
   if (interruptedTasks.length > 0) {
     const taskSummary = interruptedTasks.map(t =>

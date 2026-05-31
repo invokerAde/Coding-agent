@@ -18,6 +18,14 @@ export class BackgroundRegistry {
   private tasks = new Map<string, BackgroundSubagentTask>()
 
   register(task: BackgroundSubagentTask): void {
+    // Preserve abortController from an existing entry if the new one doesn't provide it.
+    // This prevents the subagent runtime from overwriting the scheduler's abortController.
+    if (!task.abortController) {
+      const existing = this.tasks.get(task.agentId)
+      if (existing?.abortController) {
+        task.abortController = existing.abortController
+      }
+    }
     this.tasks.set(task.agentId, task)
   }
 

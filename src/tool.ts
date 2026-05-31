@@ -191,6 +191,19 @@ export class ToolRegistry {
       cap.isEnabled = true
     }
     this.capabilities = [...this.capabilities, ...capabilities]
+
+    // Also register executable capabilities in toolsStore so find() and execute() work
+    for (const cap of capabilities) {
+      if (!cap.run) continue
+      if (this.toolsStore.some(t => t.name === cap.name)) continue
+      this.toolsStore.push({
+        name: cap.name,
+        description: cap.description,
+        inputSchema: cap.inputSchema,
+        schema: cap.schema ?? (z.any() as z.ZodType<unknown>),
+        run: cap.run,
+      })
+    }
   }
 
   /** Register deferred capabilities (MCP tools, skills) */

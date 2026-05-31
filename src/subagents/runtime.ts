@@ -81,7 +81,7 @@ export async function createSubagentRuntime(
     createdAt,
   }
 
-  // Register in background registry
+  // Register in background registry (preserve abortController if scheduler pre-registered)
   backgroundRegistry.register({
     agentId,
     sessionId: args.parentSessionId,
@@ -90,6 +90,7 @@ export async function createSubagentRuntime(
     permissionMode: args.permissionMode,
     status: 'running',
     startedAt: createdAt,
+    abortController: controller,
   })
 
   let notification: TaskNotification
