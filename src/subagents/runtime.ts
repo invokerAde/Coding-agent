@@ -24,6 +24,8 @@ export interface CreateSubagentRuntimeArgs {
   runInBackground: boolean
   parentSessionId: string
   cwd: string
+  /** Override working directory for isolated execution (worktrees). */
+  cwdOverride?: string
   modelAdapter: ModelAdapter
   tools: ToolRegistry
   permissions?: PermissionManager
@@ -148,9 +150,11 @@ export async function createSubagentRuntime(
       },
     }) as ToolRegistry
 
+    const executionCwd = args.cwdOverride ?? args.cwd
+
     // 5. Build compiler deps
     const compilerDeps = {
-      cwd: args.cwd,
+      cwd: executionCwd,
       permissionSummary: args.permissions?.getSummary() ?? [],
       skills: [],
       mcpServers: [],
@@ -166,7 +170,7 @@ export async function createSubagentRuntime(
       tools: subagentTools,
       sessionMessages,
       compilerDeps,
-      cwd: args.cwd,
+      cwd: executionCwd,
       sessionId: args.parentSessionId,
       permissions: args.permissions,
       maxSteps: MAX_SUBAGENT_STEPS,
