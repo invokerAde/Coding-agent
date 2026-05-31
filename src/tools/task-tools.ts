@@ -122,3 +122,152 @@ function createTaskCreateBatchTool(
     },
   }
 }
+
+function createTaskListTool(getSessionId: () => string) {
+  return {
+    name: 'task_list',
+    description: 'List all tasks in the DAG with status, dependencies, worktree, owner, and recent events.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        taskId: {
+          type: 'string',
+          description: 'Optional: show details for a specific task only',
+        },
+      },
+    },
+    run: async (input: { taskId?: string }, _ctx: ToolContext): Promise<ToolResult> => {
+      const sessionId = getSessionId()
+      const store = await import('../tasks/store.js')
+
+      if (input.taskId) {
+        const task = await store.readTask(sessionId, input.taskId)
+        if (!task) {
+          return { ok: false, output: `Task "${input.taskId}" not found.` }
+        }
+        const events = (await store.readTaskEvents(sessionId))
+          .filter(e => e.taskId === input.taskId)
+        const lines = [
+          `Task: ${task.id}`,
+          `Subject: ${task.subject}`,
+          `Status: ${task.status}`,
+          `Strategy: ${task.environmentStrategy}`,
+          `Subagent: ${task.subagentType}`,
+          `Permission: ${task.permissionMode}`,
+          `Blocked by: ${task.blockedBy.join(', ') || '(none)'}`,
+          `Dependents: ${task.dependents.join(', ') || '(none)'}`,
+          `Attempts: ${task.attempts}/${task.maxAttempts}`,
+          task.worktree ? `Worktree: ${task.worktree}` : '',
+          task.branchName ? `Branch: ${task.branchName}` : '',
+          task.agentId ? `Agent: ${task.agentId}` : '',
+          task.resultSummary ? `Result: ${task.resultSummary}` : '',
+          task.error ? `Error: ${task.error}` : '',
+          '',
+          `Recent events (${events.length}):`,
+          ...events.slice(-10).map(e =>
+            `  ${e.timestamp}  ${e.type}  ${e.payload ? JSON.stringify(e.payload) : ''}`
+          ),
+        ]
+        return { ok: true, output: lines.filter(Boolean).join('\n') }
+      }
+
+      const tasks = await store.listTasks(sessionId)
+      const byStatus = {
+        pending: tasks.filter(t => t.status === 'pending').length,
+        ready: tasks.filter(t => t.status === 'ready').length,
+        in_progress: tasks.filter(t => t.status === 'in_progress').length,
+        completed: tasks.filter(t => t.status === 'completed').length,
+        failed: tasks.filter(t => t.status === 'failed').length,
+        interrupted: tasks.filter(t => t.status === 'interrupted').length,
+        blocked: tasks.filter(t => t.status === 'blocked').length,
+      }
+
+      const lines = [
+        '## Task DAG Summary',
+        '',
+        `Pending: ${byStatus.pending}  Ready: ${byStatus.ready}  Running: ${byStatus.in_progress}`,
+        `Completed: ${byStatus.completed}  Failed: ${byStatus.failed}  Interrupted: ${byStatus.interrupted}  Blocked: ${byStatus.blocked}`,
+        '',
+        '| ID | Status | Strategy | Subject | Deps |',
+        '|----|--------|----------|---------|------|',
+        ...tasks.map(t =>
+          `| ${t.id} | ${t.status} | ${t.environmentStrategy} | ${t.subject.slice(0, 40)} | ${t.blockedBy.join(', ') || '-'} |`
+        ),
+      ]
+
+      return { ok: true, output: lines.join('\n') }
+    },
+  }
+}
+
+function createTaskUpdateTool(getSessionId: () => string) {
+  return {
+    name: 'task_update',
+    description: 'Update task description, dependencies, or strategy. Cannot directly set status to completed.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        id: { type: 'string', description: 'Task ID to update' },
+        subject: { type: 'string', description: 'New subject' },
+        description: { type: 'string', description: 'New prompt/description' },
+        blockedBy: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'New dependency list',
+        },
+        environmentStrategy: {
+          type: 'string',
+          enum: ['SHARED', 'ISOLATED'],
+        },
+        baseRef: { type: 'string', description: 'New base git ref' },
+        maxAttempts: { type: 'number', description: 'New max attempts' },
+      },
+      required: ['id'],
+    },
+    run: async (input: {
+      id: string
+      subject?: string
+      description?: string
+      blockedBy?: string[]
+      environmentStrategy?: 'SHARED' | 'ISOLATED'
+      baseRef?: string
+      maxAttempts?: number
+    }, _ctx: ToolContext): Promise<ToolResult> => {
+      const sessionId = getSessionId()
+      const store = await import('../tasks/store.js')
+
+      const task = await store.readTask(sessionId, input.id)
+      if (!task) {
+        return { ok: false, output: `Task "${input.id}" not found.` }
+      }
+
+      if (task.status === 'completed') {
+        return { ok: false, output: `Cannot update completed task "${input.id}".` }
+      }
+
+      if (input.blockedBy) {
+        const allTasks = await store.listTasks(sessionId)
+        const allIds = new Set(allTasks.map(t => t.id))
+        for (const dep of input.blockedBy) {
+          if (!allIds.has(dep)) {
+            return { ok: false, output: `Unknown dependency "${dep}".` }
+          }
+        }
+      }
+
+      const updates: Record<string, unknown> = {}
+      if (input.subject !== undefined) updates.subject = input.subject
+      if (input.description !== undefined) updates.description = input.description
+      if (input.blockedBy !== undefined) updates.blockedBy = input.blockedBy
+      if (input.environmentStrategy !== undefined) updates.environmentStrategy = input.environmentStrategy
+      if (input.baseRef !== undefined) updates.baseRef = input.baseRef
+      if (input.maxAttempts !== undefined) updates.maxAttempts = input.maxAttempts
+
+      const updated = await store.updateTask(sessionId, input.id, updates as any)
+      return {
+        ok: true,
+        output: `Task "${input.id}" updated.\nStatus: ${updated?.status}\nSubject: ${updated?.subject}`,
+      }
+    },
+  }
+}
