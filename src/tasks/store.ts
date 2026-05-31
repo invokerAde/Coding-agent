@@ -43,3 +43,59 @@ export async function readTaskEvents(sessionId: string): Promise<TaskEvent[]> {
     throw err
   }
 }
+
+export async function writeTask(
+  sessionId: string,
+  task: TaskNode,
+): Promise<void> {
+  const filePath = taskFilePath(sessionId, task.id)
+  await ensureDir(path.dirname(filePath))
+  await writeFile(filePath, JSON.stringify(task, null, 2), 'utf8')
+}
+
+export async function readTask(
+  sessionId: string,
+  taskId: string,
+): Promise<TaskNode | null> {
+  const filePath = taskFilePath(sessionId, taskId)
+  try {
+    const content = await readFile(filePath, 'utf8')
+    return JSON.parse(content) as TaskNode
+  } catch (err) {
+    if (isEnoentError(err)) return null
+    throw err
+  }
+}
+
+export async function listTasks(sessionId: string): Promise<TaskNode[]> {
+  try {
+    const dir = tasksDir(sessionId)
+    const entries = await readdir(dir)
+    const taskFiles = entries.filter(e => e.endsWith('.json'))
+    const tasks: TaskNode[] = []
+    for (const file of taskFiles) {
+      const task = await readTask(sessionId, file.replace('.json', ''))
+      if (task) tasks.push(task)
+    }
+    return tasks
+  } catch (err) {
+    if (isEnoentError(err)) return []
+    throw err
+  }
+}
+
+export async function updateTask(
+  sessionId: string,
+  taskId: string,
+  updates: Partial<TaskNode>,
+): Promise<TaskNode | null> {
+  const task = await readTask(sessionId, taskId)
+  if (!task) return null
+  const updated: TaskNode = {
+    ...task,
+    ...updates,
+    updatedAt: new Date().toISOString(),
+  }
+  await writeTask(sessionId, updated)
+  return updated
+}
