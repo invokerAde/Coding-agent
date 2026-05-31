@@ -99,3 +99,105 @@ export async function updateTask(
   await writeTask(sessionId, updated)
   return updated
 }
+
+export function detectCycle(tasks: Map<string, TaskNode>): string[] | null {
+  const inDegree = new Map<string, number>()
+  const adjacency = new Map<string, string[]>()
+
+  for (const [id, task] of tasks) {
+    if (!inDegree.has(id)) inDegree.set(id, 0)
+    if (!adjacency.has(id)) adjacency.set(id, [])
+    for (const dep of task.blockedBy) {
+      if (!adjacency.has(dep)) adjacency.set(dep, [])
+      adjacency.get(dep)!.push(id)
+      inDegree.set(id, (inDegree.get(id) ?? 0) + 1)
+    }
+  }
+
+  const queue: string[] = []
+  for (const [id, deg] of inDegree) {
+    if (deg === 0) queue.push(id)
+  }
+
+  const sorted: string[] = []
+  while (queue.length > 0) {
+    const node = queue.shift()!
+    sorted.push(node)
+    for (const neighbor of adjacency.get(node) ?? []) {
+      const newDeg = (inDegree.get(neighbor) ?? 1) - 1
+      inDegree.set(neighbor, newDeg)
+      if (newDeg === 0) queue.push(neighbor)
+    }
+  }
+
+  if (sorted.length !== tasks.size) {
+    const remaining = new Set(tasks.keys())
+    for (const s of sorted) remaining.delete(s)
+    return [...remaining]
+  }
+  return null
+}
+
+export interface DagValidationResult {
+  ok: boolean
+  errors: string[]
+}
+
+export function validateTaskBatch(
+  inputs: TaskCreateInput[],
+  existingTasks: Map<string, TaskNode>,
+): DagValidationResult {
+  const errors: string[] = []
+  const allIds = new Set<string>()
+
+  // Collect all IDs (existing + new)
+  for (const id of existingTasks.keys()) allIds.add(id)
+  for (const input of inputs) {
+    if (allIds.has(input.id)) {
+      errors.push(`Task "${input.id}" already exists`)
+    }
+    allIds.add(input.id)
+  }
+
+  // Validate dependencies exist
+  for (const input of inputs) {
+    for (const dep of input.blockedBy ?? []) {
+      if (!allIds.has(dep)) {
+        errors.push(`Task "${input.id}" depends on unknown task "${dep}"`)
+      }
+    }
+  }
+
+  if (errors.length > 0) return { ok: false, errors }
+
+  // Build temporary DAG with existing + new tasks
+  const tempTasks = new Map<string, TaskNode>()
+  for (const [id, task] of existingTasks) {
+    tempTasks.set(id, task)
+  }
+  for (const input of inputs) {
+    tempTasks.set(input.id, {
+      id: input.id,
+      subject: input.subject,
+      description: input.description,
+      status: 'pending',
+      blockedBy: input.blockedBy ?? [],
+      dependents: [],
+      subagentType: input.subagentType ?? 'implementation',
+      permissionMode: input.permissionMode ?? 'acceptEdits',
+      environmentStrategy: input.environmentStrategy ?? 'ISOLATED',
+      baseRef: input.baseRef ?? 'HEAD',
+      attempts: 0,
+      maxAttempts: input.maxAttempts ?? 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    } as TaskNode)
+  }
+
+  const cycle = detectCycle(tempTasks)
+  if (cycle) {
+    errors.push(`Cycle detected involving tasks: ${cycle.join(', ')}`)
+  }
+
+  return { ok: errors.length === 0, errors }
+}
