@@ -4,7 +4,7 @@ import { listBackgroundTasks } from './background-tasks.js'
 import { createTaskTools } from './tools/task-tools.js'
 import type { SchedulerContext } from './tasks/scheduler.js'
 import { scanAndDispatch } from './tasks/scheduler.js'
-import { listTasks } from './tasks/store.js'
+import { listTasks, setStoreWorkspace } from './tasks/store.js'
 import { generateAutoHints } from './utils/search-hints.js'
 import { runAgentTurn } from './agent-loop.js'
 import {
@@ -1656,6 +1656,9 @@ export async function runTtyApp(args: TtyAppArgs): Promise<void> {
     transcriptBodyLines: 20,
   }
   state.historyIndex = state.history.length
+
+  // Initialize task store to workspace-local .mini-code/tasks/
+  setStoreWorkspace(args.cwd)
 
   const permissionArgs: TtyAppArgs = {
     ...args,

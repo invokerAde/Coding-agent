@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto'
 import {
   setStoreBaseDir,
   resetStoreBaseDir,
+  setStoreWorkspace,
   writeTask,
   readTask,
   listTasks,
@@ -527,5 +528,45 @@ describe('Recovery with active agent IDs', () => {
     // Still-running should remain in_progress
     const running = await readTask(sessionId, 'still-running')
     assert.equal(running!.status, 'in_progress')
+  })
+})
+
+describe('Workspace-local path default', () => {
+  const sessionId = 'test-ws-path'
+  const wsRoot = path.join(TEST_DIR, 'my-project')
+
+  before(() => {
+    // Clear override so we use workspace-local default
+    resetStoreBaseDir()
+    setStoreWorkspace(wsRoot)
+  })
+
+  after(() => {
+    resetStoreBaseDir()
+  })
+
+  it('stores tasks under <workspace>/.mini-code/tasks/<sessionId> by default', async () => {
+    await writeTask(sessionId, {
+      id: 'ws-task',
+      subject: 'Workspace path test',
+      description: 'Verifies default path is workspace-local',
+      status: 'ready',
+      blockedBy: [],
+      dependents: [],
+      subagentType: 'implementation' as const,
+      permissionMode: 'acceptEdits' as const,
+      environmentStrategy: 'ISOLATED' as const,
+      baseRef: 'HEAD',
+      attempts: 0,
+      maxAttempts: 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    })
+
+    // Task file should exist at the workspace-local path
+    const expectedPath = path.join(wsRoot, '.mini-code', 'tasks', sessionId, 'ws-task.json')
+    const { stat } = await import('node:fs/promises')
+    const st = await stat(expectedPath)
+    assert.ok(st.isFile())
   })
 })

@@ -4,7 +4,7 @@ import { generateAgentId } from '../subagents/types.js'
 import { backgroundRegistry } from '../subagents/background-registry.js'
 import type { TaskNode } from './types.js'
 import { MAX_CONCURRENT } from './types.js'
-import { listTasks, updateTask, appendTaskEvent, resolveDependents, blockDependents } from './store.js'
+import { listTasks, readTask, updateTask, appendTaskEvent, resolveDependents, blockDependents } from './store.js'
 import { createWorktree } from './worktree-manager.js'
 import type { ModelAdapter } from '../types.js'
 import type { ToolRegistry } from '../tool.js'
@@ -58,36 +58,13 @@ async function handleTaskFailure(
   }
 }
 
+/** Dispatch an already-claimed ISOLATED task. Does NOT set in_progress — caller did that. */
 async function dispatchIsolatedTask(
   task: TaskNode,
   ctx: SchedulerContext,
+  agentId: string,
+  taskAbortController: AbortController,
 ): Promise<void> {
-  const agentId = generateAgentId()
-  const taskAbortController = new AbortController()
-
-  // Mark in_progress with agentId and register in background registry
-  await updateTask(ctx.sessionId, task.id, {
-    status: 'in_progress',
-    agentId,
-  })
-  await appendTaskEvent(ctx.sessionId, {
-    timestamp: new Date().toISOString(),
-    type: 'task_started',
-    taskId: task.id,
-    payload: { agentId },
-  })
-
-  backgroundRegistry.register({
-    agentId,
-    sessionId: ctx.sessionId,
-    description: task.subject,
-    subagentType: task.subagentType,
-    permissionMode: task.permissionMode,
-    status: 'running',
-    startedAt: Date.now(),
-    abortController: taskAbortController,
-  })
-
   let worktreePath: string
   let branch: string
   try {
@@ -177,36 +154,13 @@ async function dispatchIsolatedTask(
   }
 }
 
+/** Dispatch an already-claimed SHARED task. Does NOT set in_progress — caller did that. */
 async function dispatchSharedTask(
   task: TaskNode,
   ctx: SchedulerContext,
+  agentId: string,
+  taskAbortController: AbortController,
 ): Promise<void> {
-  const agentId = generateAgentId()
-  const taskAbortController = new AbortController()
-
-  // Mark in_progress with agentId and register in background registry
-  await updateTask(ctx.sessionId, task.id, {
-    status: 'in_progress',
-    agentId,
-  })
-  await appendTaskEvent(ctx.sessionId, {
-    timestamp: new Date().toISOString(),
-    type: 'task_started',
-    taskId: task.id,
-    payload: { agentId },
-  })
-
-  backgroundRegistry.register({
-    agentId,
-    sessionId: ctx.sessionId,
-    description: task.subject,
-    subagentType: task.subagentType,
-    permissionMode: task.permissionMode,
-    status: 'running',
-    startedAt: Date.now(),
-    abortController: taskAbortController,
-  })
-
   const runtimeArgs: CreateSubagentRuntimeArgs = {
     subagentType: task.subagentType,
     permissionMode: task.permissionMode,
@@ -264,13 +218,14 @@ export async function scanAndDispatch(ctx: SchedulerContext): Promise<{
     return { dispatched: 0, skippedBlocked: 0, atCapacity: true }
   }
 
-  const availableSlots = MAX_CONCURRENT - inProgress
+  // Pool task ID → status for dependency checking
+  const taskMap = new Map(tasks.map(t => [t.id, t]))
 
-  const readyTasks = tasks.filter(t => {
+  const candidates = tasks.filter(t => {
     if (t.status !== 'ready' && t.status !== 'pending') return false
     if (t.status === 'pending') {
       const allBlockersCompleted = t.blockedBy.every(depId => {
-        const dep = tasks.find(d => d.id === depId)
+        const dep = taskMap.get(depId)
         return dep?.status === 'completed'
       })
       return allBlockersCompleted
@@ -278,7 +233,7 @@ export async function scanAndDispatch(ctx: SchedulerContext): Promise<{
     return true
   })
 
-  readyTasks.sort((a, b) => {
+  candidates.sort((a, b) => {
     if (a.environmentStrategy !== b.environmentStrategy) {
       return a.environmentStrategy === 'ISOLATED' ? -1 : 1
     }
@@ -287,27 +242,73 @@ export async function scanAndDispatch(ctx: SchedulerContext): Promise<{
 
   let dispatched = 0
 
-  for (const task of readyTasks) {
+  for (const candidate of candidates) {
+    const availableSlots = MAX_CONCURRENT - inProgress - dispatched
     if (dispatched >= availableSlots) break
 
-    if (task.status === 'pending') {
-      await updateTask(ctx.sessionId, task.id, { status: 'ready' })
+    // ── Atomic claim: re-read, validate, write in_progress ──
+    const fresh = await readTask(ctx.sessionId, candidate.id)
+    if (!fresh) continue
+    if (fresh.status !== 'ready' && fresh.status !== 'pending') continue
+
+    // Re-validate deps for pending tasks
+    if (fresh.status === 'pending') {
+      const latestTasks = await listTasks(ctx.sessionId)
+      const latestMap = new Map(latestTasks.map(t => [t.id, t]))
+      const allCompleted = fresh.blockedBy.every(depId => {
+        const dep = latestMap.get(depId)
+        return dep?.status === 'completed'
+      })
+      if (!allCompleted) continue
     }
 
-    if (task.environmentStrategy === 'ISOLATED') {
-      void dispatchIsolatedTask(task, ctx)
+    const agentId = generateAgentId()
+    const taskAbortController = new AbortController()
+
+    // Persist claim before dispatch
+    await updateTask(ctx.sessionId, fresh.id, {
+      status: 'in_progress',
+      agentId,
+    })
+    await appendTaskEvent(ctx.sessionId, {
+      timestamp: new Date().toISOString(),
+      type: 'task_started',
+      taskId: fresh.id,
+      payload: { agentId },
+    })
+
+    // Register in background registry for abort/lookup
+    backgroundRegistry.register({
+      agentId,
+      sessionId: ctx.sessionId,
+      description: fresh.subject,
+      subagentType: fresh.subagentType,
+      permissionMode: fresh.permissionMode,
+      status: 'running',
+      startedAt: Date.now(),
+      abortController: taskAbortController,
+    })
+
+    // Fire-and-forget dispatch (task already claimed)
+    if (fresh.environmentStrategy === 'ISOLATED') {
+      void dispatchIsolatedTask(fresh, ctx, agentId, taskAbortController)
     } else {
-      void dispatchSharedTask(task, ctx)
+      void dispatchSharedTask(fresh, ctx, agentId, taskAbortController)
     }
     dispatched++
   }
 
+  // Re-read tasks for skipped-blocked count (deps may have changed)
+  const finalTasks = await listTasks(ctx.sessionId)
+  const finalMap = new Map(finalTasks.map(t => [t.id, t]))
+
   return {
     dispatched,
-    skippedBlocked: tasks.filter(t =>
-      t.status === 'pending' && t.blockedBy.length > 0 &&
-      !t.blockedBy.every(depId => tasks.find(d => d.id === depId)?.status === 'completed')
-    ).length,
+    skippedBlocked: finalTasks.filter(t => {
+      if (t.status !== 'pending') return false
+      if (t.blockedBy.length === 0) return false
+      return !t.blockedBy.every(depId => finalMap.get(depId)?.status === 'completed')
+    }).length,
     atCapacity: false,
   }
 }

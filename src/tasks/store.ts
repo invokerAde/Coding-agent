@@ -1,12 +1,17 @@
 // src/tasks/store.ts
 import { mkdir, readFile, writeFile, appendFile, readdir } from 'node:fs/promises'
 import path from 'node:path'
-import { MINI_CODE_DIR } from '../config.js'
 import { isEnoentError } from '../utils/errors.js'
 import type { TaskNode, TaskEvent, TaskCreateInput } from './types.js'
 import { TASKS_DIR_NAME } from './types.js'
 
 let _baseDir: string | null = null
+let _workspaceRoot: string = process.cwd()
+
+/** Set the workspace root directory. Tasks are stored under <workspace>/.mini-code/tasks/. */
+export function setStoreWorkspace(workspaceRoot: string): void {
+  _workspaceRoot = path.resolve(workspaceRoot)
+}
 
 export function setStoreBaseDir(dir: string): void {
   _baseDir = dir
@@ -17,7 +22,7 @@ export function resetStoreBaseDir(): void {
 }
 
 function getBaseDir(): string {
-  return _baseDir ?? MINI_CODE_DIR
+  return _baseDir ?? path.join(_workspaceRoot, '.mini-code')
 }
 
 function tasksDir(sessionId: string): string {

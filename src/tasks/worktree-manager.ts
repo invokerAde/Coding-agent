@@ -2,13 +2,12 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import path from 'node:path'
-import { MINI_CODE_DIR } from '../config.js'
 import { WORKTREES_DIR_NAME } from './types.js'
 
 const execFileAsync = promisify(execFile)
 
-function worktreesRoot(sessionId: string): string {
-  return path.join(MINI_CODE_DIR, WORKTREES_DIR_NAME, sessionId)
+function worktreesRoot(sessionId: string, projectRoot: string): string {
+  return path.join(projectRoot, '.mini-code', WORKTREES_DIR_NAME, sessionId)
 }
 
 function branchName(taskId: string, sessionId: string): string {
@@ -37,7 +36,7 @@ export async function createWorktree(
   baseRef: string,
 ): Promise<{ worktreePath: string; branch: string }> {
   const branch = branchName(taskId, sessionId)
-  const wtPath = path.join(worktreesRoot(sessionId), taskId)
+  const wtPath = path.join(worktreesRoot(sessionId, projectRoot), taskId)
 
   // Create the branch based on baseRef
   await git(['branch', branch, baseRef], projectRoot)
@@ -70,7 +69,7 @@ export async function removeWorktree(
   taskId: string,
   projectRoot: string,
 ): Promise<void> {
-  const wtPath = path.join(worktreesRoot(sessionId), taskId)
+  const wtPath = path.join(worktreesRoot(sessionId, projectRoot), taskId)
   const branch = branchName(taskId, sessionId)
 
   try {
