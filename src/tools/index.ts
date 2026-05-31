@@ -59,6 +59,12 @@ export async function createDefaultToolRegistry(args: {
     run_in_background?: boolean
     permission_mode?: 'readOnly' | 'acceptEdits'
   }, context: ToolContext) => Promise<ToolResult>
+  taskTools?: Array<{
+    name: string
+    description: string
+    inputSchema: Record<string, unknown>
+    run: (input: unknown, ctx: ToolContext) => Promise<ToolResult>
+  }>
 }): Promise<ToolRegistry> {
   const skills = await discoverLoadedSkills(args.cwd)
   const mcpServers = args.runtime?.mcpServers ?? {}
@@ -167,6 +173,29 @@ export async function createDefaultToolRegistry(args: {
       mutates: true,
       roles: ['orchestrator'],
     }])
+  }
+
+  // Register task DAG tools (orchestrator-only)
+  if (args.taskTools) {
+    for (const toolDef of args.taskTools) {
+      registry.registerResidentCapabilities([
+        {
+          id: toolDef.name,
+          name: toolDef.name,
+          description: toolDef.description,
+          source: 'builtin' as const,
+          kind: 'native' as const,
+          searchHints: generateAutoHints(toolDef.name, toolDef.description),
+          deferPolicy: 'resident' as const,
+          isEnabled: true,
+          priority: PRIORITY_NATIVE,
+          inputSchema: toolDef.inputSchema,
+          roles: ['orchestrator'],
+          mutates: toolDef.name === 'task_create_batch' || toolDef.name === 'task_update' || toolDef.name === 'task_dispatch_ready',
+          run: toolDef.run,
+        },
+      ])
+    }
   }
 
   return registry
