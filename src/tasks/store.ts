@@ -21,3 +21,25 @@ function eventsFilePath(sessionId: string): string {
 async function ensureDir(dir: string): Promise<void> {
   await mkdir(dir, { recursive: true })
 }
+
+export async function appendTaskEvent(
+  sessionId: string,
+  event: TaskEvent,
+): Promise<void> {
+  const filePath = eventsFilePath(sessionId)
+  await ensureDir(path.dirname(filePath))
+  const line = JSON.stringify(event) + '\n'
+  await appendFile(filePath, line, 'utf8')
+}
+
+export async function readTaskEvents(sessionId: string): Promise<TaskEvent[]> {
+  const filePath = eventsFilePath(sessionId)
+  try {
+    const content = await readFile(filePath, 'utf8')
+    const lines = content.trim().split('\n').filter(Boolean)
+    return lines.map(line => JSON.parse(line) as TaskEvent)
+  } catch (err) {
+    if (isEnoentError(err)) return []
+    throw err
+  }
+}
