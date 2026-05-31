@@ -1,6 +1,11 @@
 import crypto from 'node:crypto'
 import process from 'node:process'
 import { listBackgroundTasks } from './background-tasks.js'
+import { createTaskTools } from './tools/task-tools.js'
+import type { SchedulerContext } from './tasks/scheduler.js'
+import { scanAndDispatch } from './tasks/scheduler.js'
+import { listTasks } from './tasks/store.js'
+import { generateAutoHints } from './utils/search-hints.js'
 import { runAgentTurn } from './agent-loop.js'
 import {
   SLASH_COMMANDS,
@@ -62,7 +67,7 @@ import {
   type TranscriptSelection,
 } from './ui.js'
 import type { RuntimeConfig } from './config.js'
-import type { ToolRegistry } from './tool.js'
+import type { ToolContext, ToolRegistry, ToolResult } from './tool.js'
 import type { ChatMessage, ModelAdapter, DagSessionState, TurnEntryPlan } from './types.js'
 import type { ContextStats } from './utils/token-estimator.js'
 import { computeContextStatsFromRuntime } from './utils/token-estimator.js'
@@ -1181,6 +1186,25 @@ async function handleInput(
         lines.push(`  ${t.agentId}  ${t.status.padEnd(12)} ${t.description}`)
       }
     }
+
+    // Show task DAG status
+    const sessionTasks = await listTasks(args.sessionId)
+    if (sessionTasks.length > 0) {
+      const taskCounts = {
+        pending: sessionTasks.filter(t => t.status === 'pending').length,
+        ready: sessionTasks.filter(t => t.status === 'ready').length,
+        in_progress: sessionTasks.filter(t => t.status === 'in_progress').length,
+        completed: sessionTasks.filter(t => t.status === 'completed').length,
+        failed: sessionTasks.filter(t => t.status === 'failed').length,
+      }
+      lines.push('')
+      lines.push('## Task DAG')
+      lines.push(`Pending: ${taskCounts.pending}  Ready: ${taskCounts.ready}  Running: ${taskCounts.in_progress}`)
+      lines.push(`Completed: ${taskCounts.completed}  Failed: ${taskCounts.failed}`)
+      const isolatedRunning = sessionTasks.filter(t => t.status === 'in_progress' && t.environmentStrategy === 'ISOLATED').length
+      lines.push(`Isolated lanes: ${isolatedRunning}`)
+    }
+
     pushTranscriptEntry(state, {
       kind: 'assistant',
       body: lines.join('\n'),
@@ -1233,6 +1257,17 @@ async function handleInput(
     message: { role: 'user', content: input },
   })
   args.dagState.activeTipUuid = userMsgUuid
+
+  // Auto-scan ready tasks before turn
+  scanAndDispatch({
+    sessionId: args.sessionId,
+    cwd: args.cwd,
+    modelAdapter: args.model,
+    tools: args.tools,
+    permissions: args.permissions,
+    model: args.runtime?.model,
+  }).catch(() => {})
+
   pushTranscriptEntry(state, {
     kind: 'user',
     body: input,
@@ -1549,6 +1584,17 @@ async function handleInput(
   }
 
   finalizeDanglingRunningTools(state)
+
+  // Auto-scan after turn to pick up newly unblocked tasks
+  scanAndDispatch({
+    sessionId: args.sessionId,
+    cwd: args.cwd,
+    modelAdapter: args.model,
+    tools: args.tools,
+    permissions: args.permissions,
+    model: args.runtime?.model,
+  }).catch(() => {})
+
   if (getRunningToolEntries(state).length === 0) {
     state.status = null
   }
@@ -1618,6 +1664,50 @@ export async function runTtyApp(args: TtyAppArgs): Promise<void> {
   }
   await permissionArgs.permissions.whenReady()
   await refreshSystemPrompt(permissionArgs)
+
+  // Lazy scheduler context — captures toolRegistry for task dispatch
+  let schedulerCtx: SchedulerContext | null = null
+  const getSchedulerCtx = (): SchedulerContext => {
+    if (!schedulerCtx) {
+      schedulerCtx = {
+        sessionId: permissionArgs.sessionId,
+        cwd: permissionArgs.cwd,
+        modelAdapter: permissionArgs.model,
+        tools: permissionArgs.tools,
+        permissions: permissionArgs.permissions,
+        model: permissionArgs.runtime?.model,
+      }
+    }
+    return schedulerCtx
+  }
+
+  const taskToolDefs = createTaskTools({
+    getSessionId: () => permissionArgs.sessionId,
+    getSchedulerCtx,
+  })
+
+  // Register task DAG tools as resident orchestrator-only capabilities
+  if (taskToolDefs.length > 0) {
+    for (const toolDef of taskToolDefs) {
+      permissionArgs.tools.registerResidentCapabilities([
+        {
+          id: toolDef.name,
+          name: toolDef.name,
+          description: toolDef.description,
+          source: 'builtin' as const,
+          kind: 'native' as const,
+          searchHints: generateAutoHints(toolDef.name, toolDef.description),
+          deferPolicy: 'resident' as const,
+          isEnabled: true,
+          priority: 100,
+          inputSchema: toolDef.inputSchema,
+          roles: ['orchestrator'],
+          mutates: toolDef.name === 'task_create_batch' || toolDef.name === 'task_update' || toolDef.name === 'task_dispatch_ready',
+          run: toolDef.run as (input: unknown, context: ToolContext) => Promise<ToolResult>,
+        },
+      ])
+    }
+  }
 
   // Show loaded instruction files at startup
   const memoryFiles = await discoverInstructionFiles(args.cwd)
