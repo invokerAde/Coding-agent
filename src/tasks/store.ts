@@ -201,3 +201,55 @@ export function validateTaskBatch(
 
   return { ok: errors.length === 0, errors }
 }
+
+export async function resolveDependents(
+  sessionId: string,
+  completedTaskId: string,
+): Promise<string[]> {
+  const tasks = await listTasks(sessionId)
+  const taskMap = new Map(tasks.map(t => [t.id, t]))
+  const unblocked: string[] = []
+
+  for (const task of tasks) {
+    if (task.status !== 'pending') continue
+    const remaining = task.blockedBy.filter(dep => {
+      const depTask = taskMap.get(dep)
+      return depTask?.status !== 'completed'
+    })
+    if (remaining.length === 0 && task.blockedBy.length > 0) {
+      await updateTask(sessionId, task.id, {
+        status: 'ready',
+        blockedBy: remaining,
+      })
+      await appendTaskEvent(sessionId, {
+        timestamp: new Date().toISOString(),
+        type: 'task_unblocked',
+        taskId: task.id,
+        payload: { unblockedBy: completedTaskId },
+      })
+      unblocked.push(task.id)
+    } else if (remaining.length !== task.blockedBy.length) {
+      await updateTask(sessionId, task.id, { blockedBy: remaining })
+    }
+  }
+
+  return unblocked
+}
+
+export async function blockDependents(
+  sessionId: string,
+  failedTaskId: string,
+): Promise<void> {
+  const tasks = await listTasks(sessionId)
+  for (const task of tasks) {
+    if (task.blockedBy.includes(failedTaskId) && task.status === 'ready') {
+      await updateTask(sessionId, task.id, { status: 'blocked' })
+      await appendTaskEvent(sessionId, {
+        timestamp: new Date().toISOString(),
+        type: 'task_failed',
+        taskId: task.id,
+        payload: { reason: `Dependency "${failedTaskId}" failed` },
+      })
+    }
+  }
+}
