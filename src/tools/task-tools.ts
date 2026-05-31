@@ -271,3 +271,46 @@ function createTaskUpdateTool(getSessionId: () => string) {
     },
   }
 }
+
+function createTaskDispatchReadyTool(
+  getSessionId: () => string,
+  getSchedulerCtx: () => SchedulerContext,
+) {
+  return {
+    name: 'task_dispatch_ready',
+    description: 'Trigger the scheduler to scan for and dispatch ready tasks.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {},
+    },
+    run: async (_input: Record<string, never>, _ctx: ToolContext): Promise<ToolResult> => {
+      const result = await scanAndDispatch(getSchedulerCtx())
+
+      const lines = [
+        result.dispatched > 0
+          ? `Dispatched ${result.dispatched} task(s).`
+          : 'No ready tasks to dispatch.',
+        result.atCapacity ? '(Max concurrent subagents reached.)' : '',
+        result.skippedBlocked > 0
+          ? `${result.skippedBlocked} task(s) still blocked by dependencies.`
+          : '',
+      ]
+
+      return { ok: true, output: lines.filter(Boolean).join('\n') }
+    },
+  }
+}
+
+export interface TaskToolsOptions {
+  getSessionId: () => string
+  getSchedulerCtx: () => SchedulerContext
+}
+
+export function createTaskTools(options: TaskToolsOptions) {
+  return [
+    createTaskCreateBatchTool(options.getSessionId, options.getSchedulerCtx),
+    createTaskListTool(options.getSessionId),
+    createTaskUpdateTool(options.getSessionId),
+    createTaskDispatchReadyTool(options.getSessionId, options.getSchedulerCtx),
+  ]
+}
