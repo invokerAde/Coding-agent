@@ -1673,21 +1673,24 @@ export async function runTtyApp(args: TtyAppArgs): Promise<void> {
   await permissionArgs.permissions.whenReady()
   await refreshSystemPrompt(permissionArgs)
 
-  // Lazy scheduler context — captures toolRegistry for task dispatch
-  let schedulerCtx: SchedulerContext | null = null
-  const getSchedulerCtx = (): SchedulerContext => {
-    if (!schedulerCtx) {
-      schedulerCtx = {
-        sessionId: permissionArgs.sessionId,
-        cwd: permissionArgs.cwd,
-        modelAdapter: permissionArgs.model,
-        tools: permissionArgs.tools,
-        permissions: permissionArgs.permissions,
-        model: permissionArgs.runtime?.model,
-      }
-    }
-    return schedulerCtx
-  }
+  // Scheduler context — reads sessionId fresh each time so /new and /resume work correctly
+  const getSchedulerCtx = (): SchedulerContext => ({
+    sessionId: permissionArgs.sessionId,
+    cwd: permissionArgs.cwd,
+    modelAdapter: permissionArgs.model,
+    tools: permissionArgs.tools,
+    permissions: permissionArgs.permissions,
+    model: permissionArgs.runtime?.model,
+    onTaskCompleted: (_taskId, result) => {
+      permissionArgs.pendingSubagentNotifications.push({
+        agentId: result.agentId,
+        taskId: _taskId,
+        status: result.taskNotification.status as 'completed' | 'failed' | 'interrupted',
+        summary: result.taskNotification.summary,
+        result: result.taskNotification.result,
+      })
+    },
+  })
 
   const taskToolDefs = createTaskTools({
     getSessionId: () => permissionArgs.sessionId,

@@ -156,6 +156,15 @@ async function main(): Promise<void> {
       tools,
       permissions,
       model: runtime?.model,
+      onTaskCompleted: (_taskId, result) => {
+        pendingSubagentNotifications.push({
+          agentId: result.agentId,
+          taskId: _taskId,
+          status: result.taskNotification.status as 'completed' | 'failed' | 'interrupted',
+          summary: result.taskNotification.summary,
+          result: result.taskNotification.result,
+        })
+      },
     }),
   })
   for (const toolDef of taskTools) {

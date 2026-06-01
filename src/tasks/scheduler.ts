@@ -303,13 +303,33 @@ export async function scanAndDispatch(
     dispatched++
   }
 
-  // Wait for dispatched tasks to finish in sync mode (e.g. task_create_batch)
+  // Wait for dispatched tasks to finish in sync mode (e.g. task_create_batch).
+  // Re-dispatches newly unblocked tasks so chained dependencies complete in one call.
   if (sync) {
-    let remaining = true
-    while (remaining) {
+    const MAX_SYNC_WAIT = 300 // 10 minutes (300 × 2s polls)
+    let waited = 0
+    while (waited < MAX_SYNC_WAIT) {
       await new Promise(r => setTimeout(r, 2000))
+      waited++
       const current = await listTasks(ctx.sessionId)
-      remaining = current.some(t => t.status === 'in_progress' || t.status === 'ready')
+      const running = current.filter(t => t.status === 'in_progress')
+      const ready = current.filter(t => t.status === 'ready')
+      const pending = current.filter(t => t.status === 'pending')
+      const failed = current.filter(t => t.status === 'failed')
+
+      // Stop if nothing is running and nothing is waiting to be dispatched
+      if (running.length === 0 && ready.length === 0 && pending.length === 0) break
+
+      // Re-dispatch newly unblocked tasks that became ready or are still pending
+      // (dependencies complete → resolveDependents → status becomes ready)
+      if ((ready.length > 0 || pending.length > 0) && running.length < MAX_CONCURRENT) {
+        await scanAndDispatch(ctx) // recursive, non-sync — just claims and starts
+        dispatched += ready.length + pending.length
+      }
+
+      // If all remaining tasks have failed, nothing more to do
+      const nonFailed = current.filter(t => t.status !== 'failed')
+      if (nonFailed.every(t => t.status !== 'in_progress' && t.status !== 'ready' && t.status !== 'pending')) break
     }
   }
 
