@@ -155,6 +155,11 @@ export async function createSubagentRuntime(
 
     const executionCwd = args.cwdOverride ?? args.cwd
 
+    // Auto-trust execution cwd for subagents with acceptEdits so file writes don't require approval
+    if (args.permissionMode === 'acceptEdits') {
+      args.permissions?.addTrustedEditDirectory(executionCwd)
+    }
+
     // 5. Build compiler deps
     const compilerDeps = {
       cwd: executionCwd,

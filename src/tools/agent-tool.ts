@@ -20,7 +20,7 @@ const AGENT_TASK_DESCRIPTION = [
   '- verification: Read-only investigation (read_file, grep_files, list_files, registry_search)',
   '- fork: Zero-copy context inheritance from the current session (default)',
   '',
-  'Default permission_mode: implementation=acceptEdits, verification/fork=readOnly',
+  'Default permission_mode: implementation/fork=acceptEdits, verification=readOnly',
   'Set run_in_background=true for async tasks; the notification is returned in a future turn.',
   'Subagents CANNOT create other subagents.',
 ].join('\n')

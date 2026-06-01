@@ -316,7 +316,7 @@ async function main(): Promise<void> {
           continue
         }
 
-        const localCommandResult = await tryHandleLocalCommand(input, { cwd, tools })
+        const localCommandResult = await tryHandleLocalCommand(input, { cwd, tools, sessionId: taskSessionId })
         if (localCommandResult !== null) {
           console.log(`\n${localCommandResult}\n`)
           continue

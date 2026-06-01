@@ -42,14 +42,17 @@ export function createAgentTaskDispatch(args: AgentTaskDispatchArgs) {
       (input.subagent_type as SubagentType) ?? 'fork'
     const permissionMode: 'readOnly' | 'acceptEdits' =
       (input.permission_mode as 'readOnly' | 'acceptEdits') ??
-      (subagentType === 'implementation' ? 'acceptEdits' : 'readOnly')
+      (subagentType === 'verification' ? 'readOnly' : 'acceptEdits')
     const runInBackground = input.run_in_background ?? false
 
     if (runInBackground) {
       const agentId = generateAgentId()
 
-      // Fire-and-forget: start execution, notify on completion
-      const parentAbortSignal = args.getParentAbortSignal?.()
+      // Fire-and-forget: start execution, notify on completion.
+      // Background subagents use a standalone task-level AbortController so they
+      // survive parent turn abort — only the scheduler or an explicit abortTask
+      // call via the background registry can cancel them.
+      const taskController = new AbortController()
       createSubagentRuntime({
         subagentType,
         permissionMode,
@@ -63,7 +66,7 @@ export function createAgentTaskDispatch(args: AgentTaskDispatchArgs) {
         tools: args.tools,
         permissions: args.permissions,
         agentId,
-        parentAbortSignal,
+        taskAbortController: taskController,
       })
         .then((result) => {
           if (result.taskNotification.status === 'running') return

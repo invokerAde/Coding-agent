@@ -383,7 +383,7 @@ export class AnthropicModelAdapter implements ModelAdapter {
     private readonly getRuntimeConfig: () => Promise<RuntimeConfig>,
   ) {}
 
-  async next(messages: ChatMessage[]) {
+  async next(messages: ChatMessage[], signal?: AbortSignal) {
     const runtime = await this.getRuntimeConfig()
     const payload = toAnthropicMessages(messages)
 
@@ -467,23 +467,35 @@ export class AnthropicModelAdapter implements ModelAdapter {
 
     const maxRetries = getRetryLimit()
     let response: Response | null = null
+    let lastError: Error | null = null
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
-      response = await fetch(url, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(requestBody),
-      })
-      if (response.ok) {
-        break
+      try {
+        response = await fetch(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(requestBody),
+          signal,
+        })
+        lastError = null
+        if (response.ok) {
+          break
+        }
+        if (!shouldRetryStatus(response.status) || attempt >= maxRetries) {
+          break
+        }
+        const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'))
+        await sleep(getRetryDelayMs(attempt + 1, retryAfterMs))
+      } catch (err) {
+        lastError = err instanceof Error ? err : new Error(String(err))
+        if (attempt >= maxRetries) break
+        // Abort errors don't retry — propagate immediately
+        if (signal?.aborted) throw lastError
+        await sleep(getRetryDelayMs(attempt + 1, null))
       }
-      if (!shouldRetryStatus(response.status) || attempt >= maxRetries) {
-        break
-      }
-      const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'))
-      await sleep(getRetryDelayMs(attempt + 1, retryAfterMs))
     }
 
     if (!response) {
+      if (lastError) throw lastError
       throw new Error('Model request failed before receiving a response')
     }
 

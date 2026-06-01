@@ -1217,6 +1217,7 @@ async function handleInput(
   const localCommandResult = await tryHandleLocalCommand(input, {
     cwd: args.cwd,
     tools: args.tools,
+    sessionId: args.sessionId,
   })
   if (localCommandResult !== null) {
     pushTranscriptEntry(state, {

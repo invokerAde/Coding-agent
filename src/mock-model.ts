@@ -22,7 +22,7 @@ function extractLatestAssistantCall(messages: ChatMessage[]): string | undefined
 }
 
 export class MockModelAdapter implements ModelAdapter {
-  async next(messages: ChatMessage[]): Promise<AgentStep> {
+  async next(messages: ChatMessage[], _signal?: AbortSignal): Promise<AgentStep> {
     const toolMessage = lastToolMessage(messages)
     if (toolMessage?.role === 'tool_result') {
       const lastCall = extractLatestAssistantCall(messages)

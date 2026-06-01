@@ -9,6 +9,7 @@ import {
 import { initializeRepo, renderInitReport } from './init.js'
 import { discoverInstructionFiles, renderMemoryReport } from './memory.js'
 import type { ToolRegistry } from './tool.js'
+import { backgroundRegistry } from './subagents/background-registry.js'
 
 export type SlashCommand = {
   name: string
@@ -133,6 +134,11 @@ export const SLASH_COMMANDS: SlashCommand[] = [
     description: 'Compress conversation context to free up context window space.',
   },
   {
+    name: '/abort',
+    usage: '/abort <agent-id>',
+    description: 'Abort a running background subagent task.',
+  },
+  {
     name: '/init',
     usage: '/init',
     description: 'Create .mini-code/, .gitignore entries, and MINI.md in the current project (idempotent).',
@@ -159,6 +165,7 @@ export async function tryHandleLocalCommand(
   context?: {
     cwd?: string
     tools?: ToolRegistry
+    sessionId?: string
   },
 ): Promise<string | null> {
   const cwd = context?.cwd ?? process.cwd()
@@ -225,15 +232,38 @@ export async function tryHandleLocalCommand(
       .join('\n')
   }
 
+  if (input.startsWith('/abort ')) {
+    const agentId = input.slice('/abort '.length).trim()
+    if (!agentId) {
+      return '用法: /abort <agent-id>\nRunning subagents:\n' + formatRunningSubagents(context?.sessionId)
+    }
+    const task = backgroundRegistry.get(agentId)
+    if (!task) {
+      return `No subagent found with ID '${agentId}'.`
+    }
+    if (task.status !== 'running') {
+      return `Subagent ${agentId} is already ${task.status}.`
+    }
+    backgroundRegistry.abortTask(agentId)
+    return `Aborted subagent ${agentId} (${task.description}).`
+  }
+
   if (input === '/status') {
     const runtime = await loadRuntimeConfig()
-    return [
+    const lines = [
       `model: ${runtime.model}`,
       `baseUrl: ${runtime.baseUrl}`,
       `auth: ${runtime.authToken ? 'ANTHROPIC_AUTH_TOKEN' : 'ANTHROPIC_API_KEY'}`,
       `mcp servers: ${Object.keys(runtime.mcpServers).length}`,
       runtime.sourceSummary,
-    ].join('\n')
+    ]
+    const runningSummary = formatRunningSubagents(context?.sessionId)
+    if (runningSummary) {
+      lines.push('')
+      lines.push('--- background subagents ---')
+      lines.push(runningSummary)
+    }
+    return lines.join('\n')
   }
 
   if (input === '/init') {
@@ -262,6 +292,16 @@ export async function tryHandleLocalCommand(
   }
 
   return null
+}
+
+function formatRunningSubagents(sessionId?: string): string {
+  if (!sessionId) return ''
+  const tasks = backgroundRegistry.listBySession(sessionId)
+  const running = tasks.filter(t => t.status === 'running')
+  if (running.length === 0) return ''
+  return running
+    .map(t => `${t.agentId}  ${t.subagentType}/${t.permissionMode}  ${t.description}`)
+    .join('\n')
 }
 
 export function completeSlashCommand(line: string): [string[], string] {

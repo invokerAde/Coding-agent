@@ -195,7 +195,10 @@ export const runCommandTool: ToolDefinition<Input> = {
     const knownCommand = isAllowedCommand(normalized.command)
 
     // Commands that only exist inside bash, not as standalone .exe on Windows
-    const BASH_ONLY = new Set(['cp', 'mv', 'mkdir', 'rm', 'ls', 'cat', 'grep', 'sed', 'find', 'head', 'tail', 'wc', 'pwd', 'echo', 'df', 'du', 'free', 'uname', 'uptime', 'whoami'])
+    const BASH_ONLY = new Set(['cp', 'mv', 'mkdir', 'rm', 'ls', 'cat', 'grep', 'sed', 'find', 'head', 'tail', 'wc', 'pwd', 'echo', 'df', 'du', 'free', 'uname', 'uptime', 'whoami',
+      // Windows cmd.exe built-ins — must go through bash since no standalone .exe exists
+      'dir', 'type', 'copy', 'del', 'ren', 'rename', 'cls',
+    ])
     const needsBash = useShell || BASH_ONLY.has(normalized.command)
 
     const command = needsBash ? 'bash' : normalized.command
@@ -238,15 +241,23 @@ export const runCommandTool: ToolDefinition<Input> = {
       }
     }
 
-    const result = await execFileAsync(command, args, {
-      cwd: effectiveCwd,
-      maxBuffer: 1024 * 1024,
-      env: process.env,
-    })
+    try {
+      const result = await execFileAsync(command, args, {
+        cwd: effectiveCwd,
+        maxBuffer: 1024 * 1024,
+        env: process.env,
+      })
 
-    return {
-      ok: true,
-      output: [result.stdout, result.stderr].filter(Boolean).join('\n').trim(),
+      return {
+        ok: true,
+        output: [result.stdout, result.stderr].filter(Boolean).join('\n').trim(),
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      return {
+        ok: false,
+        output: `Command failed: ${message}`,
+      }
     }
   },
 }

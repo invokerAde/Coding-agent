@@ -292,7 +292,7 @@ export async function runAgentTurn(args: {
       }
     }
 
-    const next = await args.model.next(modelMessages)
+    const next = await args.model.next(modelMessages, args.abortSignal)
 
     if (next.type === 'assistant') {
       const isEmpty = isEmptyAssistantResponse(next.content)
