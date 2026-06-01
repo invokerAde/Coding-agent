@@ -98,6 +98,7 @@ async function main(): Promise<void> {
   })
   const permissions = new PermissionManager(cwd)
   await permissions.whenReady()
+  permissions.addTrustedEditDirectory(cwd)
   const model =
     process.env.MINI_CODE_MODEL_MODE === 'mock'
       ? new MockModelAdapter()

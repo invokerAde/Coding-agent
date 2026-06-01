@@ -64,6 +64,12 @@ function createTaskCreateBatchTool(
       required: ['tasks'],
     },
     run: async (input: { tasks: TaskCreateInput[] }, _ctx: ToolContext): Promise<ToolResult> => {
+      if (!Array.isArray(input?.tasks)) {
+        return {
+          ok: false,
+          output: 'tasks must be an array of task objects, each with at least: id, subject, description.',
+        }
+      }
       const sessionId = getSessionId()
       const existingTasks = await listTasks(sessionId)
       const existingMap = new Map(existingTasks.map(t => [t.id, t]))
