@@ -12,7 +12,7 @@ type Input = {
 export const webSearchTool: ToolDefinition<Input> = {
   name: 'web_search',
   description:
-    'Search the public web using DuckDuckGo. Use this for current information, documentation, or anything outside the local workspace.',
+    'Search the public web using DuckDuckGo, with sogou as fallback. Use this for current information, documentation, or anything outside the local workspace.',
   inputSchema: {
     type: 'object',
     properties: {

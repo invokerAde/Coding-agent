@@ -13,7 +13,7 @@ type Input = {
 
 export const grepFilesTool: ToolDefinition<Input> = {
   name: 'grep_files',
-  description: 'Search for text in files using ripgrep.',
+  description: 'Search for text in files using ripgrep (falls back to git grep if rg is not installed).',
   inputSchema: {
     type: 'object',
     properties: {
@@ -31,6 +31,9 @@ export const grepFilesTool: ToolDefinition<Input> = {
       ? await resolveToolPath(context, input.path, 'search')
       : '.'
 
+    if (typeof input.pattern !== 'string' || !input.pattern.trim()) {
+      return { ok: false, output: 'pattern is required and must be a non-empty string' }
+    }
     // Try ripgrep first, fall back to git grep
     let output: string
     try {

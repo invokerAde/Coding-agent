@@ -48,8 +48,17 @@ export const patchFileTool: ToolDefinition<Input> = {
     ).min(1),
   }),
   async run(input, context) {
+    if (!Array.isArray(input.replacements)) {
+      return { ok: false, output: 'replacements must be an array' }
+    }
     const target = await resolveToolPath(context, input.path, 'write')
-    let content = await readFile(target, 'utf8')
+    let content: string
+    try {
+      content = await readFile(target, 'utf8')
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      return { ok: false, output: `Cannot read ${input.path}: ${msg}` }
+    }
     const applied: string[] = []
 
     for (const [index, replacement] of input.replacements.entries()) {

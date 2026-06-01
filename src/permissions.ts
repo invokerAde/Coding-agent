@@ -170,6 +170,8 @@ export class PermissionManager {
   private turnAllowAllEdits = false
   /** Directories where edits are always auto-approved (e.g. ISOLATED worktrees). */
   private readonly trustedEditDirectories = new Set<string>()
+  /** Command names (not full signatures) always allowed (e.g. bash for sandboxed subagents). */
+  private readonly trustedCommandNames = new Set<string>()
   private ready: Promise<void>
 
   constructor(
@@ -224,6 +226,12 @@ export class PermissionManager {
   /** Auto-approve edits within this directory (e.g. ISOLATED worktree roots). Survives turns. */
   addTrustedEditDirectory(dir: string): void {
     this.trustedEditDirectories.add(normalizePath(dir))
+  }
+
+  /** Pre-approve a command name so it never requires a prompt.
+   *  Use for sandboxed subagent worktrees where bash/node are safe. */
+  allowCommand(commandName: string): void {
+    this.trustedCommandNames.add(commandName)
   }
 
   /** Remove a previously trusted edit directory. */
@@ -350,6 +358,10 @@ export class PermissionManager {
     await this.ready
 
     await this.ensurePathAccess(commandCwd, 'command_cwd')
+
+    if (this.trustedCommandNames.has(command)) {
+      return
+    }
 
     const dangerousReason = classifyDangerousCommand(command, args)
     const reason = options?.forcePromptReason?.trim() || dangerousReason

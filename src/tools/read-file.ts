@@ -26,13 +26,19 @@ export const readFileTool: ToolDefinition<Input> = {
     required: ['path'],
   },
   schema: z.object({
-    path: z.string(),
+    path: z.string().min(1),
     offset: z.number().int().min(0).optional(),
     limit: z.number().int().min(1).max(MAX_READ_LIMIT).optional(),
   }),
   async run(input, context) {
     const target = await resolveToolPath(context, input.path, 'read')
-    const content = await readFile(target, 'utf8')
+    let content: string
+    try {
+      content = await readFile(target, 'utf8')
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      return { ok: false, output: `Cannot read ${input.path}: ${msg}` }
+    }
     const offset = Math.max(0, input.offset ?? 0)
     const limit = Math.min(MAX_READ_LIMIT, input.limit ?? DEFAULT_READ_LIMIT)
     const end = Math.min(content.length, offset + limit)

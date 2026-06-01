@@ -1,4 +1,5 @@
 // src/tools/task-tools.ts
+import { z } from 'zod'
 import type { ToolContext, ToolResult } from '../tool.js'
 import type { TaskCreateInput, TaskNode } from '../tasks/types.js'
 import {
@@ -63,6 +64,19 @@ function createTaskCreateBatchTool(
       },
       required: ['tasks'],
     },
+    schema: z.object({
+      tasks: z.array(z.object({
+        id: z.string().min(1),
+        subject: z.string().min(1),
+        description: z.string().min(1),
+        blockedBy: z.array(z.string()).optional(),
+        subagentType: z.enum(['implementation', 'verification', 'fork']).optional(),
+        permissionMode: z.enum(['readOnly', 'acceptEdits']).optional(),
+        environmentStrategy: z.enum(['SHARED', 'ISOLATED']).optional(),
+        baseRef: z.string().optional(),
+        maxAttempts: z.number().int().positive().optional(),
+      })),
+    }),
     run: async (input: { tasks: TaskCreateInput[] }, _ctx: ToolContext): Promise<ToolResult> => {
       if (!Array.isArray(input?.tasks)) {
         return {
@@ -123,13 +137,18 @@ function createTaskCreateBatchTool(
           updatedAt: now,
         }
 
-        await writeTask(sessionId, task)
-        await appendTaskEvent(sessionId, {
-          timestamp: now,
-          type: 'task_created',
-          taskId: task.id,
-          payload: { subject: task.subject, status: task.status },
-        })
+        try {
+          await writeTask(sessionId, task)
+          await appendTaskEvent(sessionId, {
+            timestamp: now,
+            type: 'task_created',
+            taskId: task.id,
+            payload: { subject: task.subject, status: task.status },
+          })
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          return { ok: false, output: `Failed to persist task ${task.id}: ${msg}` }
+        }
         created.push(task)
       }
 
@@ -137,7 +156,7 @@ function createTaskCreateBatchTool(
       const { rebuildDependents } = await import('../tasks/store.js')
       await rebuildDependents(sessionId)
 
-      const dispatchResult = await scanAndDispatch(getSchedulerCtx())
+      const dispatchResult = await scanAndDispatch(getSchedulerCtx(), { sync: true })
 
       const lines = [
         `Created ${created.length} task(s):`,
@@ -170,17 +189,32 @@ function createTaskListTool(getSessionId: () => string) {
         },
       },
     },
+    schema: z.object({
+      taskId: z.string().optional(),
+    }),
     run: async (input: { taskId?: string }, _ctx: ToolContext): Promise<ToolResult> => {
       const sessionId = getSessionId()
       const store = await import('../tasks/store.js')
 
       if (input.taskId) {
-        const task = await store.readTask(sessionId, input.taskId)
+        let task: TaskNode | null
+        try {
+          task = await store.readTask(sessionId, input.taskId)
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          return { ok: false, output: `Failed to read task ${input.taskId}: ${msg}` }
+        }
         if (!task) {
           return { ok: false, output: `Task "${input.taskId}" not found.` }
         }
-        const events = (await store.readTaskEvents(sessionId))
-          .filter(e => e.taskId === input.taskId)
+        let events: Awaited<ReturnType<typeof store.readTaskEvents>>
+        try {
+          events = await store.readTaskEvents(sessionId)
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          return { ok: false, output: `Failed to read task events: ${msg}` }
+        }
+        const filtered = events.filter(e => e.taskId === input.taskId)
         const lines = [
           `Task: ${task.id}`,
           `Subject: ${task.subject}`,
@@ -197,8 +231,8 @@ function createTaskListTool(getSessionId: () => string) {
           task.resultSummary ? `Result: ${task.resultSummary}` : '',
           task.error ? `Error: ${task.error}` : '',
           '',
-          `Recent events (${events.length}):`,
-          ...events.slice(-10).map(e =>
+          `Recent events (${filtered.length}):`,
+          ...filtered.slice(-10).map(e =>
             `  ${e.timestamp}  ${e.type}  ${e.payload ? JSON.stringify(e.payload) : ''}`
           ),
         ]
@@ -270,6 +304,16 @@ function createTaskUpdateTool(getSessionId: () => string) {
       },
       required: ['id'],
     },
+    schema: z.object({
+      id: z.string().min(1),
+      subject: z.string().optional(),
+      description: z.string().optional(),
+      blockedBy: z.array(z.string()).optional(),
+      environmentStrategy: z.enum(['SHARED', 'ISOLATED']).optional(),
+      permissionMode: z.enum(['readOnly', 'acceptEdits']).optional(),
+      baseRef: z.string().optional(),
+      maxAttempts: z.number().int().positive().optional(),
+    }),
     run: async (input: {
       id: string
       subject?: string
@@ -283,7 +327,13 @@ function createTaskUpdateTool(getSessionId: () => string) {
       const sessionId = getSessionId()
       const store = await import('../tasks/store.js')
 
-      const task = await store.readTask(sessionId, input.id)
+      let task: TaskNode | null
+      try {
+        task = await store.readTask(sessionId, input.id)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        return { ok: false, output: `Failed to read task ${input.id}: ${msg}` }
+      }
       if (!task) {
         return { ok: false, output: `Task "${input.id}" not found.` }
       }
@@ -323,11 +373,22 @@ function createTaskUpdateTool(getSessionId: () => string) {
       if (input.baseRef !== undefined) updates.baseRef = input.baseRef
       if (input.maxAttempts !== undefined) updates.maxAttempts = input.maxAttempts
 
-      const updated = await store.updateTask(sessionId, input.id, updates as any)
+      let updated: TaskNode | null
+      try {
+        updated = await store.updateTask(sessionId, input.id, updates as any)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        return { ok: false, output: `Failed to update task ${input.id}: ${msg}` }
+      }
 
       // Rebuild dependents if blockedBy changed
       if (input.blockedBy !== undefined) {
-        await store.rebuildDependents(sessionId)
+        try {
+          await store.rebuildDependents(sessionId)
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          return { ok: false, output: `Failed to rebuild dependents: ${msg}` }
+        }
 
         // Re-evaluate status: if task was blocked and all new deps are done, make it ready
         if (updated && (updated.status === 'blocked' || updated.status === 'pending')) {
@@ -363,6 +424,7 @@ function createTaskDispatchReadyTool(
       type: 'object' as const,
       properties: {},
     },
+    schema: z.object({}),
     run: async (_input: Record<string, never>, _ctx: ToolContext): Promise<ToolResult> => {
       const result = await scanAndDispatch(getSchedulerCtx())
 

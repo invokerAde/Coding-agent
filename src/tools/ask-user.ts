@@ -20,6 +20,9 @@ export const askUserTool: ToolDefinition<Input> = {
     question: z.string().min(1),
   }),
   async run(input) {
+    if (typeof input.question !== 'string') {
+      return { ok: false, output: 'question is required and must be a string' }
+    }
     const question = input.question.trim()
     return {
       ok: true,

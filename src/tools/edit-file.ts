@@ -31,8 +31,17 @@ export const editFileTool: ToolDefinition<Input> = {
     replaceAll: z.boolean().optional(),
   }),
   async run(input, context) {
+    if (typeof input.search !== 'string') {
+      return { ok: false, output: 'search string is required' }
+    }
     const target = await resolveToolPath(context, input.path, 'write')
-    const original = await readFile(target, 'utf8')
+    let original: string
+    try {
+      original = await readFile(target, 'utf8')
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      return { ok: false, output: `Cannot read ${input.path}: ${msg}` }
+    }
 
     if (!original.includes(input.search)) {
       return {

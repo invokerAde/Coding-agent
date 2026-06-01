@@ -158,6 +158,10 @@ export async function createSubagentRuntime(
     // Auto-trust execution cwd for subagents with acceptEdits so file writes don't require approval
     if (args.permissionMode === 'acceptEdits') {
       args.permissions?.addTrustedEditDirectory(executionCwd)
+      // Pre-approve bash/sh/node — subagents in ISOLATED worktrees need them for dev work
+      for (const cmd of ['bash', 'sh', 'node']) {
+        args.permissions?.allowCommand(cmd)
+      }
     }
 
     // 5. Build compiler deps

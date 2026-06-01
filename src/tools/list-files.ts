@@ -20,8 +20,15 @@ export const listFilesTool: ToolDefinition<Input> = {
     path: z.string().optional(),
   }),
   async run(input, context) {
-    const target = await resolveToolPath(context, input.path ?? '.', 'list')
-    const entries = await readdir(target, { withFileTypes: true })
+    const dirPath = typeof input.path === 'string' ? input.path : '.'
+    const target = await resolveToolPath(context, dirPath, 'list')
+    let entries: { isDirectory(): boolean; name: string }[]
+    try {
+      entries = await readdir(target, { withFileTypes: true })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      return { ok: false, output: `Cannot list ${dirPath}: ${msg}` }
+    }
     const lines = entries
       .slice(0, 200)
       .map(entry => `${entry.isDirectory() ? 'dir ' : 'file'} ${entry.name}`)

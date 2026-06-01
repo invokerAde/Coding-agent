@@ -208,11 +208,15 @@ async function dispatchSharedTask(
   }
 }
 
-export async function scanAndDispatch(ctx: SchedulerContext): Promise<{
+export async function scanAndDispatch(
+  ctx: SchedulerContext,
+  opts?: { sync?: boolean },
+): Promise<{
   dispatched: number
   skippedBlocked: number
   atCapacity: boolean
 }> {
+  const sync = opts?.sync ?? false
   const tasks = await listTasks(ctx.sessionId)
   const inProgress = countInProgress(tasks)
 
@@ -297,6 +301,16 @@ export async function scanAndDispatch(ctx: SchedulerContext): Promise<{
       void dispatchSharedTask(fresh, ctx, agentId, taskAbortController)
     }
     dispatched++
+  }
+
+  // Wait for dispatched tasks to finish in sync mode (e.g. task_create_batch)
+  if (sync) {
+    let remaining = true
+    while (remaining) {
+      await new Promise(r => setTimeout(r, 2000))
+      const current = await listTasks(ctx.sessionId)
+      remaining = current.some(t => t.status === 'in_progress' || t.status === 'ready')
+    }
   }
 
   // Re-read tasks for skipped-blocked count (deps may have changed)

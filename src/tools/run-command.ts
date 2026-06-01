@@ -52,6 +52,15 @@ function isReadOnlyCommand(command: string): boolean {
   return READONLY_COMMANDS.has(command)
 }
 
+// Commands that only exist inside bash, not as standalone .exe on Windows
+const BASH_ONLY = new Set([
+  'cp', 'mv', 'mkdir', 'rm', 'ls', 'cat', 'grep', 'sed', 'find',
+  'head', 'tail', 'wc', 'pwd', 'echo', 'df', 'du', 'free', 'uname',
+  'uptime', 'whoami',
+  // Windows cmd.exe built-ins — must go through bash since no standalone .exe exists
+  'dir', 'type', 'copy', 'del', 'ren', 'rename', 'cls',
+])
+
 type Input = {
   command: string
   args?: string[]
@@ -194,11 +203,6 @@ export const runCommandTool: ToolDefinition<Input> = {
 
     const knownCommand = isAllowedCommand(normalized.command)
 
-    // Commands that only exist inside bash, not as standalone .exe on Windows
-    const BASH_ONLY = new Set(['cp', 'mv', 'mkdir', 'rm', 'ls', 'cat', 'grep', 'sed', 'find', 'head', 'tail', 'wc', 'pwd', 'echo', 'df', 'du', 'free', 'uname', 'uptime', 'whoami',
-      // Windows cmd.exe built-ins — must go through bash since no standalone .exe exists
-      'dir', 'type', 'copy', 'del', 'ren', 'rename', 'cls',
-    ])
     const needsBash = useShell || BASH_ONLY.has(normalized.command)
 
     const command = needsBash ? 'bash' : normalized.command
