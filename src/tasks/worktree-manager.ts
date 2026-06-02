@@ -84,3 +84,82 @@ export async function removeWorktree(
     // Branch may already be deleted
   }
 }
+
+export interface MergeResult {
+  ok: boolean
+  conflicted: boolean
+  summary: string
+}
+
+/** Merge a task branch into baseRef in the main project workspace. */
+export async function mergeBranchIntoBase(
+  sessionId: string,
+  taskId: string,
+  projectRoot: string,
+  baseRef: string,
+): Promise<MergeResult> {
+  const branch = branchName(taskId, sessionId)
+
+  // Validate branch exists
+  try {
+    await git(['rev-parse', '--verify', branch], projectRoot)
+  } catch {
+    return { ok: false, conflicted: false, summary: `Branch ${branch} does not exist.` }
+  }
+
+  // Checkout baseRef first
+  try {
+    await git(['checkout', baseRef], projectRoot)
+  } catch {
+    return { ok: false, conflicted: false, summary: `Cannot checkout ${baseRef}.` }
+  }
+
+  // Attempt merge
+  try {
+    const { stdout, stderr } = await git(
+      ['merge', '--no-ff', branch, '-m', `Merge task ${taskId} branch ${branch}`],
+      projectRoot,
+    )
+    return {
+      ok: true,
+      conflicted: false,
+      summary: [stdout, stderr].filter(Boolean).join('\n').trim() || 'Merge succeeded.',
+    }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err)
+
+    // Check if it's a merge conflict
+    const conflictSummary = await getMergeConflictSummary(projectRoot)
+    if (conflictSummary.length > 0) {
+      return {
+        ok: false,
+        conflicted: true,
+        summary: `Merge conflict in:\n${conflictSummary.join('\n')}`,
+      }
+    }
+
+    return { ok: false, conflicted: false, summary: `Merge failed: ${msg}` }
+  }
+}
+
+/** List files with merge conflicts via git diff --name-only --diff-filter=U. */
+export async function getMergeConflictSummary(projectRoot: string): Promise<string[]> {
+  try {
+    const { stdout } = await git(
+      ['diff', '--name-only', '--diff-filter=U'],
+      projectRoot,
+    )
+    return stdout.trim().split('\n').filter(Boolean)
+  } catch {
+    return []
+  }
+}
+
+/** Abort an in-progress merge, restoring the working tree state. */
+export async function abortMerge(projectRoot: string): Promise<void> {
+  try {
+    await git(['merge', '--abort'], projectRoot)
+  } catch {
+    // No merge in progress
+  }
+}

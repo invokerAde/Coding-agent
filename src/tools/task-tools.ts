@@ -7,8 +7,13 @@ import {
   listTasks,
   writeTask,
   appendTaskEvent,
+  readTask,
+  updateTask,
+  resolveDependents,
 } from '../tasks/store.js'
 import { scanAndDispatch, type SchedulerContext } from '../tasks/scheduler.js'
+import { mergeBranchIntoBase, removeWorktree, abortMerge } from '../tasks/worktree-manager.js'
+import type { TaskStatus } from '../tasks/types.js'
 
 function createTaskCreateBatchTool(
   getSessionId: () => string,
@@ -16,7 +21,7 @@ function createTaskCreateBatchTool(
 ) {
   return {
     name: 'task_create_batch',
-    description: 'Batch-create tasks in the persistent DAG. Tasks with no blockers are immediately marked ready. IMPORTANT: SHARED tasks MUST use readOnly (verification only). ISOLATED tasks can use acceptEdits (implementation). SHARED + acceptEdits is FORBIDDEN.',
+    description: 'Batch-create tasks in the persistent DAG. ISOLATED tasks run in git worktrees and enter awaiting_merge after execution — use task_merge to integrate them. SHARED tasks complete directly. SHARED + acceptEdits is FORBIDDEN.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -248,6 +253,9 @@ function createTaskListTool(getSessionId: () => string) {
         failed: tasks.filter(t => t.status === 'failed').length,
         interrupted: tasks.filter(t => t.status === 'interrupted').length,
         blocked: tasks.filter(t => t.status === 'blocked').length,
+        awaiting_merge: tasks.filter(t => t.status === 'awaiting_merge').length,
+        merged: tasks.filter(t => t.status === 'merged').length,
+        merge_conflicted: tasks.filter(t => t.status === 'merge_conflicted').length,
       }
 
       const lines = [
@@ -255,12 +263,14 @@ function createTaskListTool(getSessionId: () => string) {
         '',
         `Pending: ${byStatus.pending}  Ready: ${byStatus.ready}  Running: ${byStatus.in_progress}`,
         `Completed: ${byStatus.completed}  Failed: ${byStatus.failed}  Interrupted: ${byStatus.interrupted}  Blocked: ${byStatus.blocked}`,
+        `Awaiting Merge: ${byStatus.awaiting_merge}  Merged: ${byStatus.merged}  Conflicted: ${byStatus.merge_conflicted}`,
         '',
-        '| ID | Status | Strategy | Subject | Deps |',
-        '|----|--------|----------|---------|------|',
-        ...tasks.map(t =>
-          `| ${t.id} | ${t.status} | ${t.environmentStrategy} | ${t.subject.slice(0, 40)} | ${t.blockedBy.join(', ') || '-'} |`
-        ),
+        '| ID | Status | Strategy | Subject | Deps | Branch/Worktree |',
+        '|----|--------|----------|---------|------|-----------------|',
+        ...tasks.map(t => {
+          const loc = t.branchName ? (t.branchName + (t.worktree ? ' @ ' + t.worktree : '')) : '-'
+          return `| ${t.id} | ${t.status} | ${t.environmentStrategy} | ${t.subject.slice(0, 40)} | ${t.blockedBy.join(', ') || '-'} | ${loc} |`
+        }),
       ]
 
       return { ok: true, output: lines.join('\n') }
@@ -271,7 +281,7 @@ function createTaskListTool(getSessionId: () => string) {
 function createTaskUpdateTool(getSessionId: () => string) {
   return {
     name: 'task_update',
-    description: 'Update task description, dependencies, or strategy. Cannot directly set status to completed.',
+    description: 'Update task description, dependencies, strategy, or manually set status for recovery. Use task_merge for ISOLATED tasks — they need explicit merge after execution.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -301,6 +311,11 @@ function createTaskUpdateTool(getSessionId: () => string) {
         },
         baseRef: { type: 'string', description: 'New base git ref' },
         maxAttempts: { type: 'number', description: 'New max attempts' },
+        status: {
+          type: 'string',
+          enum: ['ready', 'pending', 'blocked', 'failed'],
+          description: 'Manually set task status for recovery (e.g. blocked → ready to retry). Only certain transitions allowed.',
+        },
       },
       required: ['id'],
     },
@@ -313,6 +328,7 @@ function createTaskUpdateTool(getSessionId: () => string) {
       permissionMode: z.enum(['readOnly', 'acceptEdits']).optional(),
       baseRef: z.string().optional(),
       maxAttempts: z.number().int().positive().optional(),
+      status: z.enum(['ready', 'pending', 'blocked', 'failed']).optional(),
     }),
     run: async (input: {
       id: string
@@ -323,6 +339,7 @@ function createTaskUpdateTool(getSessionId: () => string) {
       permissionMode?: 'readOnly' | 'acceptEdits'
       baseRef?: string
       maxAttempts?: number
+      status?: 'ready' | 'pending' | 'blocked' | 'failed'
     }, _ctx: ToolContext): Promise<ToolResult> => {
       const sessionId = getSessionId()
       const store = await import('../tasks/store.js')
@@ -372,6 +389,7 @@ function createTaskUpdateTool(getSessionId: () => string) {
       if (input.permissionMode !== undefined) updates.permissionMode = input.permissionMode
       if (input.baseRef !== undefined) updates.baseRef = input.baseRef
       if (input.maxAttempts !== undefined) updates.maxAttempts = input.maxAttempts
+      if (input.status !== undefined) updates.status = input.status
 
       let updated: TaskNode | null
       try {
@@ -443,6 +461,159 @@ function createTaskDispatchReadyTool(
   }
 }
 
+function createTaskMergeTool(
+  getSessionId: () => string,
+  getSchedulerCtx: () => SchedulerContext,
+) {
+  return {
+    name: 'task_merge',
+    description: [
+      'Merge a completed ISOLATED task branch into the main workspace.',
+      'Only works on tasks in awaiting_merge or merge_conflicted status.',
+      'On success: task status becomes merged, dependent tasks are unblocked.',
+      'On conflict: task status becomes merge_conflicted with conflict file list.',
+      'Use task_list to see merge status, branch, and worktree info.',
+    ].join('\n'),
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        id: { type: 'string', description: 'Task ID to merge.' },
+      },
+      required: ['id'],
+    },
+    schema: z.object({
+      id: z.string().min(1),
+    }),
+    run: async (input: { id: string }, _ctx: ToolContext): Promise<ToolResult> => {
+      const sessionId = getSessionId()
+      const task = await readTask(sessionId, input.id)
+      if (!task) {
+        return { ok: false, output: `Task "${input.id}" not found.` }
+      }
+      if (task.environmentStrategy !== 'ISOLATED') {
+        return { ok: false, output: `Task "${input.id}" is SHARED — merge not needed.` }
+      }
+      if (task.status !== 'awaiting_merge' && task.status !== 'merge_conflicted') {
+        return { ok: false, output: `Task "${input.id}" is ${task.status}, not awaiting_merge or merge_conflicted.` }
+      }
+      if (!task.branchName) {
+        return { ok: false, output: `Task "${input.id}" has no branch to merge.` }
+      }
+
+      // Abort any previous in-progress merge first
+      const ctx = getSchedulerCtx()
+      await abortMerge(ctx.cwd)
+
+      // Mark merge_in_progress
+      await updateTask(sessionId, input.id, { status: 'merge_in_progress' })
+      await appendTaskEvent(sessionId, {
+        timestamp: new Date().toISOString(),
+        type: 'merge_started',
+        taskId: input.id,
+        payload: { branch: task.branchName, baseRef: task.baseRef },
+      })
+
+      const result = await mergeBranchIntoBase(
+        sessionId,
+        input.id,
+        ctx.cwd,
+        task.baseRef,
+      )
+
+      if (result.ok) {
+        await updateTask(sessionId, input.id, {
+          status: 'merged',
+          mergedAt: new Date().toISOString(),
+        })
+        await appendTaskEvent(sessionId, {
+          timestamp: new Date().toISOString(),
+          type: 'merge_succeeded',
+          taskId: input.id,
+          payload: { summary: result.summary },
+        })
+        await resolveDependents(sessionId, input.id)
+        return { ok: true, output: `Task "${input.id}" merged successfully.\n${result.summary}` }
+      }
+
+      if (result.conflicted) {
+        await updateTask(sessionId, input.id, {
+          status: 'merge_conflicted',
+          mergeError: result.summary,
+        })
+        await appendTaskEvent(sessionId, {
+          timestamp: new Date().toISOString(),
+          type: 'merge_conflicted',
+          taskId: input.id,
+          payload: { summary: result.summary },
+        })
+        return { ok: false, output: `Merge conflict in task "${input.id}".\n${result.summary}\n\nResolve conflicts manually, then re-run task_merge.` }
+      }
+
+      // Non-conflict failure — revert to awaiting_merge for retry
+      await updateTask(sessionId, input.id, {
+        status: 'awaiting_merge',
+        mergeError: result.summary,
+      })
+      await appendTaskEvent(sessionId, {
+        timestamp: new Date().toISOString(),
+        type: 'merge_failed',
+        taskId: input.id,
+        payload: { summary: result.summary },
+      })
+      return { ok: false, output: `Merge failed for task "${input.id}".\n${result.summary}` }
+    },
+  }
+}
+
+function createTaskCleanupTool(getSessionId: () => string, getSchedulerCtx: () => SchedulerContext) {
+  return {
+    name: 'task_cleanup',
+    description: [
+      'Remove worktree and branch for a finished task.',
+      'Works on: merged, completed, failed, blocked, merge_conflicted.',
+      'Does NOT remove source files — only the git worktree and branch.',
+    ].join('\n'),
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        id: { type: 'string', description: 'Task ID to clean up.' },
+      },
+      required: ['id'],
+    },
+    schema: z.object({
+      id: z.string().min(1),
+    }),
+    run: async (input: { id: string }, _ctx: ToolContext): Promise<ToolResult> => {
+      const sessionId = getSessionId()
+      const task = await readTask(sessionId, input.id)
+      if (!task) {
+        return { ok: false, output: `Task "${input.id}" not found.` }
+      }
+      const allowed: TaskStatus[] = ['merged', 'completed', 'failed', 'blocked', 'merge_conflicted']
+      if (!allowed.includes(task.status)) {
+        return { ok: false, output: `Task "${input.id}" is ${task.status}. Only terminal tasks can be cleaned up.` }
+      }
+
+      const ctx = getSchedulerCtx()
+      try {
+        await removeWorktree(sessionId, input.id, ctx.cwd)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        return { ok: false, output: `Cleanup failed: ${msg}` }
+      }
+
+      await appendTaskEvent(sessionId, {
+        timestamp: new Date().toISOString(),
+        type: 'worktree_removed',
+        taskId: input.id,
+        payload: {},
+      })
+
+      return { ok: true, output: `Task "${input.id}" worktree and branch removed.` }
+    },
+  }
+}
+
 export interface TaskToolsOptions {
   getSessionId: () => string
   getSchedulerCtx: () => SchedulerContext
@@ -454,5 +625,7 @@ export function createTaskTools(options: TaskToolsOptions) {
     createTaskListTool(options.getSessionId),
     createTaskUpdateTool(options.getSessionId),
     createTaskDispatchReadyTool(options.getSessionId, options.getSchedulerCtx),
+    createTaskMergeTool(options.getSessionId, options.getSchedulerCtx),
+    createTaskCleanupTool(options.getSessionId, options.getSchedulerCtx),
   ]
 }

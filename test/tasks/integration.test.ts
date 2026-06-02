@@ -132,6 +132,65 @@ describe('Integration: Task lifecycle', () => {
     assert.equal(task!.status, 'interrupted')
   })
 
+  it('awaiting_merge does not unblock dependents, merged does', async () => {
+    const sessionId = 'integration-merge'
+    const { resolveDependents, updateTask } = await import('../../src/tasks/store.js')
+
+    // ISOLATED parent
+    const parent: TaskNode = {
+      id: 'merge-parent',
+      subject: 'ISOLATED parent',
+      description: 'Runs in worktree',
+      status: 'awaiting_merge' as const,
+      blockedBy: [],
+      dependents: [],
+      subagentType: 'implementation' as const,
+      permissionMode: 'acceptEdits' as const,
+      environmentStrategy: 'ISOLATED' as const,
+      baseRef: 'HEAD',
+      attempts: 0,
+      maxAttempts: 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      branchName: 'minicode/task-test-merge-parent',
+      worktree: '/tmp/worktree',
+    }
+    await writeTask(sessionId, parent)
+
+    // Child depends on parent
+    const child: TaskNode = {
+      id: 'merge-child',
+      subject: 'Child task',
+      description: 'Depends on parent merge',
+      status: 'pending' as const,
+      blockedBy: ['merge-parent'],
+      dependents: [],
+      subagentType: 'implementation' as const,
+      permissionMode: 'acceptEdits' as const,
+      environmentStrategy: 'ISOLATED' as const,
+      baseRef: 'HEAD',
+      attempts: 0,
+      maxAttempts: 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    }
+    await writeTask(sessionId, child)
+
+    // awaiting_merge should NOT unblock dependents
+    const unblocked0 = await resolveDependents(sessionId, 'merge-parent')
+    assert.equal(unblocked0.length, 0, 'awaiting_merge should not unblock')
+
+    // Now change parent to merged
+    await updateTask(sessionId, 'merge-parent', { status: 'merged', mergedAt: new Date().toISOString() })
+    const unblocked1 = await resolveDependents(sessionId, 'merge-parent')
+    assert.equal(unblocked1.length, 1, 'merged should unblock')
+    assert.ok(unblocked1.includes('merge-child'))
+
+    // Child should now be ready
+    const childAfter = await readTask(sessionId, 'merge-child')
+    assert.equal(childAfter!.status, 'ready')
+  })
+
   it('writes and reads events in order', async () => {
     const eventsSessionId = 'integration-events'
     const events = [

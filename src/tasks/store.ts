@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile, appendFile, readdir } from 'node:fs/promise
 import path from 'node:path'
 import { isEnoentError } from '../utils/errors.js'
 import type { TaskNode, TaskEvent, TaskCreateInput } from './types.js'
-import { TASKS_DIR_NAME } from './types.js'
+import { TASKS_DIR_NAME, TERMINAL_SUCCESS } from './types.js'
 
 let _baseDir: string | null = null
 let _workspaceRoot: string = process.cwd()
@@ -234,7 +234,7 @@ export async function resolveDependents(
 
     const remaining = task.blockedBy.filter(dep => {
       const depTask = taskMap.get(dep)
-      return depTask?.status !== 'completed'
+      return depTask ? !TERMINAL_SUCCESS.has(depTask.status) : true
     })
 
     if (task.status === 'pending' && remaining.length === 0 && task.blockedBy.length > 0) {
@@ -258,7 +258,10 @@ export async function resolveDependents(
   return unblocked
 }
 
-const TERMINAL_STATUSES: ReadonlySet<string> = new Set(['completed', 'failed', 'interrupted'])
+const TERMINAL_STATUSES: ReadonlySet<string> = new Set([
+  'completed', 'failed', 'interrupted', 'blocked',
+  'awaiting_merge', 'merged', 'merge_conflicted',
+])
 
 export async function blockDependents(
   sessionId: string,
@@ -275,7 +278,7 @@ export async function blockDependents(
     await updateTask(sessionId, task.id, { status: 'blocked' })
     await appendTaskEvent(sessionId, {
       timestamp: new Date().toISOString(),
-      type: 'task_failed',
+      type: 'task_blocked',
       taskId: task.id,
       payload: { reason: `Dependency "${failedTaskId}" failed` },
     })
@@ -302,9 +305,9 @@ export async function recoverInterruptedTasks(
   const interrupted: TaskNode[] = []
 
   for (const task of tasks) {
-    if (task.status !== 'in_progress') continue
+    if (task.status !== 'in_progress' && task.status !== 'merge_in_progress') continue
     // Skip tasks whose subagent is still running (has active background registry entry)
-    if (task.agentId && activeIds.has(task.agentId)) continue
+    if (task.status === 'in_progress' && task.agentId && activeIds.has(task.agentId)) continue
     task.status = 'interrupted'
     task.updatedAt = new Date().toISOString()
     await writeTask(sessionId, task)

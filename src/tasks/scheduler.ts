@@ -3,7 +3,7 @@ import { createSubagentRuntime, type CreateSubagentRuntimeArgs, type SubagentRun
 import { generateAgentId } from '../subagents/types.js'
 import { backgroundRegistry } from '../subagents/background-registry.js'
 import type { TaskNode } from './types.js'
-import { MAX_CONCURRENT } from './types.js'
+import { MAX_CONCURRENT, TERMINAL_SUCCESS } from './types.js'
 import { listTasks, readTask, updateTask, appendTaskEvent, resolveDependents, blockDependents } from './store.js'
 import { createWorktree } from './worktree-manager.js'
 import type { ModelAdapter } from '../types.js'
@@ -125,7 +125,7 @@ async function dispatchIsolatedTask(
 
     if (finalStatus === 'completed') {
       await updateTask(ctx.sessionId, task.id, {
-        status: 'completed',
+        status: 'awaiting_merge',
         agentId: result.agentId,
         resultSummary: result.taskNotification.summary,
         result: result.taskNotification.result,
@@ -142,7 +142,7 @@ async function dispatchIsolatedTask(
         taskId: task.id,
         payload: { worktree: worktreePath, branch },
       })
-      await resolveDependents(ctx.sessionId, task.id)
+      // ISOLATED tasks do NOT resolve dependents here — they wait for merge
     } else if (finalStatus === 'failed') {
       await handleTaskFailure(task, ctx, result.taskNotification.result)
     } else {
@@ -232,7 +232,7 @@ export async function scanAndDispatch(
     if (t.status === 'pending') {
       const allBlockersCompleted = t.blockedBy.every(depId => {
         const dep = taskMap.get(depId)
-        return dep?.status === 'completed'
+        return dep ? TERMINAL_SUCCESS.has(dep.status) : false
       })
       return allBlockersCompleted
     }
@@ -306,30 +306,45 @@ export async function scanAndDispatch(
   // Wait for dispatched tasks to finish in sync mode (e.g. task_create_batch).
   // Re-dispatches newly unblocked tasks so chained dependencies complete in one call.
   if (sync) {
-    const MAX_SYNC_WAIT = 300 // 10 minutes (300 × 2s polls)
+    const MAX_SYNC_WAIT = 300 // 10 minutes (300 x 2s polls)
     let waited = 0
     while (waited < MAX_SYNC_WAIT) {
       await new Promise(r => setTimeout(r, 2000))
       waited++
       const current = await listTasks(ctx.sessionId)
+      const taskMap = new Map(current.map(t => [t.id, t]))
       const running = current.filter(t => t.status === 'in_progress')
       const ready = current.filter(t => t.status === 'ready')
-      const pending = current.filter(t => t.status === 'pending')
-      const failed = current.filter(t => t.status === 'failed')
+      // Pending tasks whose blockers COULD become satisfied (in_progress deps may complete)
+      const dispatchable = current.filter(t => {
+        if (t.status !== 'pending') return false
+        return t.blockedBy.every(depId => {
+          const dep = taskMap.get(depId)
+          if (!dep) return false
+          return dep.status === 'in_progress' || TERMINAL_SUCCESS.has(dep.status)
+        })
+      })
+      // Pending tasks stuck waiting for human action (awaiting_merge / merge_conflicted)
+      const stuck = current.filter(t => {
+        if (t.status !== 'pending') return false
+        return t.blockedBy.some(depId => {
+          const dep = taskMap.get(depId)
+          return dep?.status === 'awaiting_merge' || dep?.status === 'merge_conflicted'
+        })
+      })
 
-      // Stop if nothing is running and nothing is waiting to be dispatched
-      if (running.length === 0 && ready.length === 0 && pending.length === 0) break
+      // Stop if nothing running and nothing actionable
+      if (running.length === 0 && ready.length === 0 && dispatchable.length === 0) break
 
-      // Re-dispatch newly unblocked tasks that became ready or are still pending
-      // (dependencies complete → resolveDependents → status becomes ready)
-      if ((ready.length > 0 || pending.length > 0) && running.length < MAX_CONCURRENT) {
-        await scanAndDispatch(ctx) // recursive, non-sync — just claims and starts
-        dispatched += ready.length + pending.length
+      // Re-dispatch newly unblocked or dispatchable tasks
+      if ((ready.length > 0 || dispatchable.length > 0) && running.length < MAX_CONCURRENT) {
+        await scanAndDispatch(ctx)
+        dispatched += ready.length
       }
 
-      // If all remaining tasks have failed, nothing more to do
-      const nonFailed = current.filter(t => t.status !== 'failed')
-      if (nonFailed.every(t => t.status !== 'in_progress' && t.status !== 'ready' && t.status !== 'pending')) break
+      // All non-failed tasks are terminal
+      const alive = current.filter(t => t.status !== 'failed' && t.status !== 'blocked')
+      if (alive.every(t => t.status !== 'in_progress' && t.status !== 'ready' && t.status !== 'pending')) break
     }
   }
 

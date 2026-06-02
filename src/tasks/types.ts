@@ -8,6 +8,14 @@ export type TaskStatus =
   | 'failed'
   | 'interrupted'
   | 'blocked'
+  // ── Merge lifecycle (ISOLATED tasks only) ──
+  | 'awaiting_merge'
+  | 'merge_in_progress'
+  | 'merge_conflicted'
+  | 'merged'
+
+/** Statuses that are considered terminal success for dependency resolution. */
+export const TERMINAL_SUCCESS: Set<TaskStatus> = new Set(['completed', 'merged'])
 
 export type EnvironmentStrategy = 'SHARED' | 'ISOLATED'
 
@@ -35,6 +43,10 @@ export interface TaskNode {
   resultSummary?: string
   result?: string
   error?: string
+  /** Merge error details (merge_conflicted / merge_failed). */
+  mergeError?: string
+  /** ISO timestamp of successful merge. */
+  mergedAt?: string
 }
 
 export type TaskEventType =
@@ -43,10 +55,17 @@ export type TaskEventType =
   | 'task_completed'
   | 'task_failed'
   | 'task_interrupted'
+  | 'task_blocked'
   | 'task_unblocked'
   | 'worktree_created'
   | 'worktree_retained'
+  | 'worktree_removed'
   | 'task_retry_scheduled'
+  | 'merge_requested'
+  | 'merge_started'
+  | 'merge_succeeded'
+  | 'merge_conflicted'
+  | 'merge_failed'
 
 export interface TaskEvent {
   timestamp: string
@@ -73,8 +92,11 @@ export interface TaskUpdateInput {
   description?: string
   blockedBy?: string[]
   environmentStrategy?: EnvironmentStrategy
+  permissionMode?: 'readOnly' | 'acceptEdits'
   baseRef?: string
   maxAttempts?: number
+  /** Allow manual status changes for recovery (e.g. blocked → ready). */
+  status?: TaskStatus
 }
 
 export const MAX_CONCURRENT = 3

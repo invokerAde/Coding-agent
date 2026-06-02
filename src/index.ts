@@ -180,7 +180,8 @@ async function main(): Promise<void> {
       priority: 100,
       inputSchema: toolDef.inputSchema,
       roles: ['orchestrator'] as Array<'orchestrator'>,
-      mutates: toolDef.name === 'task_create_batch' || toolDef.name === 'task_update' || toolDef.name === 'task_dispatch_ready',
+      mutates: toolDef.name === 'task_create_batch' || toolDef.name === 'task_update' || toolDef.name === 'task_dispatch_ready' || toolDef.name === 'task_merge' || toolDef.name === 'task_cleanup',
+      schema: (toolDef as any).schema,
       run: toolDef.run as (input: unknown, context: ToolContext) => Promise<ToolResult>,
     }])
   }
